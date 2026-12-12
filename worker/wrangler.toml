@@ -3,11 +3,20 @@ main = "src/index.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
 
-# Guardrails: NO cron triggers, NO KV namespaces, NO D1/R2 bindings in v1.
+# Guardrails: NO cron triggers, NO KV namespaces.
 # Public-read caching + rate limiting use the Cache API only (0 KV writes).
-# Re-scans are driven by the VM loop, never a Cloudflare Cron Trigger.
+# Weekly re-scans are driven by the VM loop hitting
+# POST /api/internal/rescan-all, never a Cloudflare Cron Trigger.
+
+# D1 (parent creates + applies schema.sql, then uncomments with real id):
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "accessproof"
+# database_id = "<parent fills in>"
 
 # Non-secret config (secrets go through `wrangler secret put`, never here):
+# Required secrets: POLAR_ACCESS_TOKEN, POLAR_WEBHOOK_SECRET (whsec_...),
+# BADGE_SECRET, INTERNAL_RESCAN_SECRET, TELEGRAM_BOT_TOKEN.
 # [vars]
 # POLAR_ORGANIZATION_ID = ""
 # POLAR_BENEFIT_TIERS = "{\"benefit_id_store\":\"store\",\"benefit_id_agency\":\"agency\"}"

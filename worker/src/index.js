@@ -1,30 +1,34 @@
 // AccessProof for WooCommerce — single Cloudflare Worker.
-// Landing + zero-login grader + scan API + Polar license/webhook wiring.
+// Landing + zero-login grader + scan API + Polar license/webhook wiring +
+// paid fulfillment MVP (site registration, scan-now, dated evidence pages).
 // Plain JS module, no build step. 0 KV writes, 0 Cron Triggers.
 // Claim rule: findings are "detected / not detected" with coverage +
 // limitations. This service never certifies a site and never makes a
 // legal determination.
+//
+// Checkout status: paid checkout CTAs are intentionally pulled (founding
+// pilot mailto only) until fulfillment passes QA. Do not re-add buy links
+// here; Polar checkout URLs live in STATE.json, not in this file.
 
-export const VERSION = "1.0.0";
+export const VERSION = "1.1.0";
 const SERVICE = "accessproof";
 const CONTACT = "hi@omnilert.tech";
+const ENTITY = "Mehraban Hamavandy (trading as OmniLertLab) · London, United Kingdom";
 const TELEGRAM_CHAT_ID = "-1005765585746";
-const UA = "AccessProof-Grader/1.0 (+https://accessproof.omnilert.tech; " + CONTACT + ")";
+const UA = "AccessProof-Grader/1.1 (+https://accessproof.omnilert.tech; " + CONTACT + ")";
+const PLUGIN_REPO_URL = "https://github.com/omnilertlab/accessproof-woo";
 
-// Parent: replace these four placeholders with live Polar checkout links.
-export const POLAR_LINKS = {
-  storeMonthly: "https://buy.polar.sh/polar_cl_ZsuosaAutk1EmQilbGQqrcSaj5TR9HIm5g6r51QziX6",
-  storeAnnual: "https://buy.polar.sh/polar_cl_9z5a1vk5x9ZSc4GOuIzbJJJ09TAxR7YLnxlwj1fMoiG",
-  agencyMonthly: "https://buy.polar.sh/polar_cl_oO9jRY9kazvLSCDEHscREjgUU0Kv7gPkWVL630MnlDA",
-  agencyAnnual: "https://buy.polar.sh/polar_cl_1i3g5lOIAhR6HeYivKj5Ww24hQJSDopv62AL7428fCs",
-};
-
-const MAX_HTML_BYTES = 1_500_000;
-const FETCH_TIMEOUT_MS = 8_000;
+// CPU/memory bounds. Analysed HTML is hard-capped; larger pages are
+// truncated to this prefix and the truncation is disclosed in coverage.
+export const MAX_HTML_BYTES = 256 * 1024;
+const FETCH_DEADLINE_MS = 8_000; // whole fetch: redirects + body drip included
 const MAX_REDIRECTS = 3;
-const SCAN_CACHE_TTL_S = 3600;
-const SCAN_RATE_LIMIT = 20; // per IP per hour
-const LICENSE_RATE_LIMIT = 60; // per IP per hour
+const SCAN_CACHE_TTL_S = 900;
+const SCAN_FAILURE_CACHE_TTL_S = 60;
+const SCAN_RATE_LIMIT = 10; // per IP per hour
+const SCAN_HOST_RATE_LIMIT = 15; // per target host per hour (cache hits exempt)
+const LICENSE_RATE_LIMIT = 20; // per IP per hour, and per key hash per hour
+const TIER_SITE_CAPS = { store: 1, agency: 5 };
 
 /* ---------------- small helpers ---------------- */
 
@@ -50,7 +54,8 @@ async function sha256Hex(text) {
 }
 
 function b64ToBytes(b64) {
-  const bin = atob(b64.replaceAll("-", "+").replaceAll("_", "/"));
+  // Throws on malformed input — callers that accept external secrets must catch.
+  const bin = atob(String(b64).replaceAll("-", "+").replaceAll("_", "/"));
   return Uint8Array.from(bin, (c) => c.charCodeAt(0));
 }
 function bytesToB64(bytes) {
@@ -58,8 +63,16 @@ function bytesToB64(bytes) {
   for (const b of bytes) bin += String.fromCharCode(b);
   return btoa(bin);
 }
-function bytesToHex(bytes) {
-  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+function bytesToB64Url(bytes) {
+  return bytesToB64(bytes).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+function randomToken() {
+  return bytesToB64Url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+async function hmacBytes(secretBytes, message) {
+  const key = await crypto.subtle.importKey("raw", secretBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(message)));
 }
 
 /* ---------------- SSRF guard ---------------- */
@@ -104,12 +117,16 @@ export function isPrivateOrReservedIPv4(o) {
 
 export function isPrivateOrReservedIPv6(host) {
   let h = host.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
-  // IPv4-mapped / compatible tail, e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1
+  // IPv4 tail, e.g. ::ffff:127.0.0.1 — check the embedded address, then
+  // normalise the tail to hex groups so prefix checks below still run.
   const tail = h.match(/(\d+\.\d+\.\d+\.\d+)$/);
   if (tail) {
     const v4 = parseIPv4(tail[1]);
-    if (v4 && isPrivateOrReservedIPv4(v4)) return true;
-    h = h.slice(0, -tail[1].length) + "0:0";
+    if (!v4) return true;
+    if (isPrivateOrReservedIPv4(v4)) return true;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    h = h.slice(0, -tail[1].length) + hi + ":" + lo;
   }
   const halves = h.split("::");
   if (halves.length > 2) return true; // malformed -> block
@@ -123,8 +140,9 @@ export function isPrivateOrReservedIPv6(host) {
     groups = h.split(":");
     if (groups.length !== 8) return true;
   }
-  const g = groups.map((x) => parseInt(x || "0", 16));
+  const g = groups.map((x) => (/^[0-9a-f]{1,4}$/.test(x) ? parseInt(x, 16) : NaN));
   if (g.some((n) => Number.isNaN(n) || n < 0 || n > 0xffff)) return true;
+  const embeddedV4 = [g[6] >> 8, g[6] & 255, g[7] >> 8, g[7] & 255];
   if (g.every((n) => n === 0)) return true;                        // :: unspecified
   if (g.slice(0, 7).every((n) => n === 0) && g[7] === 1) return true; // ::1 loopback
   if (g[0] >= 0xfe80 && g[0] <= 0xfebf) return true;               // fe80::/10 link-local
@@ -132,8 +150,20 @@ export function isPrivateOrReservedIPv6(host) {
   if ((g[0] & 0xff00) === 0xff00) return true;                     // ff00::/8 multicast
   if (g[0] === 0x2001 && g[1] === 0x0db8) return true;             // documentation
   if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // 100::/64 discard
+  if (g[0] === 0x2001 && g[1] === 0x0002) return true;             // 2001:2::/48 benchmarking
+  // Transition / translation prefixes that embed an IPv4 target. Blocked
+  // wholesale (not only private embeddings): a public store page is never
+  // legitimately served from NAT64/6to4/Teredo/SIIT space, and the embedded
+  // target cannot be trusted to stay public through translation.
+  if (g[0] === 0x0064 && g[1] === 0xff9b) return true;             // 64:ff9b::/96 NAT64 + 64:ff9b:1::/48 local-use NAT64
+  if (g[0] === 0x2002) return true;                                // 2002::/16 6to4 (embeds IPv4 in bits 16-48)
+  if (g[0] === 0x2001 && g[1] === 0x0000) return true;             // 2001::/32 Teredo
+  if (g.slice(0, 4).every((n) => n === 0) && g[4] === 0xffff && g[5] === 0) return true; // ::ffff:0:0/96 SIIT
   if (g.slice(0, 5).every((n) => n === 0) && g[5] === 0xffff) {   // ::ffff:a.b.c.d mapped
-    return isPrivateOrReservedIPv4([g[6] >> 8, g[6] & 255, g[7] >> 8, g[7] & 255]);
+    return isPrivateOrReservedIPv4(embeddedV4);
+  }
+  if (g.slice(0, 6).every((n) => n === 0)) {                       // ::a.b.c.d IPv4-compatible (deprecated)
+    return isPrivateOrReservedIPv4(embeddedV4);
   }
   return false;
 }
@@ -142,13 +172,44 @@ const BLOCKED_HOSTNAMES = new Set([
   "localhost", "metadata.google.internal", "metadata", "instance-data",
   "instance-data-compute", "metadata.azure.internal",
 ]);
+// Wildcard-DNS services that resolve an embedded IP from the hostname
+// (127.0.0.1.nip.io -> 127.0.0.1). Blocked by suffix outright.
+const WILDCARD_DNS_SUFFIXES = [
+  ".nip.io", ".sslip.io", ".xip.io", ".localtest.me", ".lvh.me",
+  ".traefik.me", ".vcap.me", ".fuf.me",
+];
+
+function hostnameEmbedsPrivateIPv4(host) {
+  const labels = host.split(".");
+  // Dotted form anywhere in the name: a.b.c.d.example.com
+  for (let i = 0; i + 3 < labels.length; i++) {
+    const quad = labels.slice(i, i + 4);
+    if (quad.every((p) => /^\d{1,3}$/.test(p))) {
+      const v4 = parseIPv4(quad.join("."));
+      if (v4 && isPrivateOrReservedIPv4(v4)) return true;
+    }
+  }
+  // Dashed form: 127-0-0-1.example.com
+  for (const label of labels) {
+    const m = label.match(/^(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})$/);
+    if (m) {
+      const v4 = parseIPv4(m.slice(1).join("."));
+      if (v4 && isPrivateOrReservedIPv4(v4)) return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Validate a user-supplied URL for server-side fetching.
  * Returns { ok:true, url } or { ok:false, error }.
- * Note: Workers fetch resolves DNS itself, so DNS-rebinding to a private
- * address cannot be fully pinned here; hostname/IP-literal checks +
- * redirect re-validation + Cloudflare egress rules are the v1 defence.
+ *
+ * Residual limit (documented in README): Workers fetch resolves DNS
+ * itself and offers no way to pin the resolved address, so a hostname
+ * whose DNS answer is a private address (rebinding / attacker-controlled
+ * zone) cannot be fully excluded here. Literal, encoded, transition-
+ * prefix and known wildcard-DNS forms are blocked; Cloudflare egress
+ * rules are the backstop for the rest.
  */
 export function validateUrlForFetch(raw) {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > 2048) {
@@ -163,7 +224,8 @@ export function validateUrlForFetch(raw) {
   let host = u.hostname.toLowerCase().replace(/\.$/, "");
   if (!host) return { ok: false, error: "invalid_url" };
   if (BLOCKED_HOSTNAMES.has(host) || host.endsWith(".localhost") ||
-      host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa")) {
+      host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa") ||
+      WILDCARD_DNS_SUFFIXES.some((s) => host.endsWith(s) || host === s.slice(1))) {
     return { ok: false, error: "host_not_allowed" };
   }
   if (host.includes(":")) { // IPv6 literal (URL keeps brackets off hostname)
@@ -176,94 +238,257 @@ export function validateUrlForFetch(raw) {
       return { ok: false, error: "invalid_url" }; // numeric-looking but unparseable
     } else if (!host.includes(".")) {
       return { ok: false, error: "host_not_allowed" }; // bare intranet name
+    } else if (hostnameEmbedsPrivateIPv4(host)) {
+      return { ok: false, error: "host_not_allowed" };
     }
   }
   u.hash = "";
   return { ok: true, url: u };
 }
 
-/* ---------------- deterministic HTML checks ---------------- */
+/* ---------------- deterministic HTML checks (linear-time) ----------------
+ * The analyser is a single-pass tag scanner over at most MAX_HTML_BYTES.
+ * No regex ever runs over unbounded inner content: tag attribute strings
+ * are length-capped, inner text is sliced before stripping, and element
+ * counts processed per check are capped. Adversarial unclosed markup
+ * therefore costs O(n), not the seconds the old backtracking regexes took.
+ */
+
+const MAX_TAGS = 20000;
+const MAX_ATTRS_LEN = 8192;
+const SAMPLE_CAPS = { anchors: 2000, images: 2000, headings: 1000, fields: 1000, labels: 1000 };
 
 function stripNoise(html) {
-  return html
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, " ")
-    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript\s*>/gi, " ");
+  const lower = html.toLowerCase();
+  const blocks = [
+    ["<!--", "-->"], ["<script", "</script"], ["<style", "</style"],
+    ["<noscript", "</noscript"], ["<template", "</template"], ["<svg", "</svg"],
+  ];
+  const parts = [];
+  let i = 0;
+  while (i < html.length) {
+    let nextIdx = -1, nextBlock = null;
+    for (const [open, close] of blocks) {
+      const idx = lower.indexOf(open, i);
+      if (idx === -1) continue;
+      // Require a tag boundary so "<scripts>" is not treated as <script>.
+      const after = lower[idx + open.length];
+      if (open !== "<!--" && after && !/[\s>/]/.test(after)) continue;
+      if (nextIdx === -1 || idx < nextIdx) { nextIdx = idx; nextBlock = [open, close]; }
+    }
+    if (nextIdx === -1) { parts.push(html.slice(i)); break; }
+    parts.push(html.slice(i, nextIdx), " ");
+    const closeIdx = lower.indexOf(nextBlock[1], nextIdx + nextBlock[0].length);
+    if (closeIdx === -1) break; // unclosed block: drop the rest
+    const gt = html.indexOf(">", closeIdx);
+    i = gt === -1 ? html.length : gt + 1;
+  }
+  return parts.join("");
 }
-function attr(tag, name) {
-  const m = tag.match(new RegExp("\\b" + name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))", "i"));
+
+function attr(attrs, name) {
+  // (^|\s) anchor so data-alt does not match alt, aria-label not label.
+  const m = attrs.match(new RegExp("(?:^|\\s)" + name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))", "i"));
   return m ? (m[1] ?? m[2] ?? m[3] ?? "") : null;
 }
+
 function decodeEntities(s) {
   return String(s)
-    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&#x([0-9a-f]{1,6});/gi, (_, h) => {
+      const n = parseInt(h, 16);
+      return n <= 0x10ffff ? String.fromCodePoint(n) : "�";
+    })
+    .replace(/&#(\d{1,7});/g, (_, d) => {
+      const n = Number(d);
+      return n <= 0x10ffff ? String.fromCodePoint(n) : "�";
+    })
     .replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&nbsp;/g, " ");
 }
+
 function textOf(fragment) {
-  return decodeEntities(fragment.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+  return decodeEntities(String(fragment).slice(0, 4000).replace(/<[^>]*>/g, " "))
+    .replace(/\s+/g, " ").trim();
 }
 
-const STATEMENT_RE = /accessibility[\s\-_]*(statement|declaration|policy)?|barrierefreiheit|accessibilit[àa]|declaraci[óo]n de accesibilidad|verklaring|tillg[äa]nglighet/i;
+// Single-pass tag scanner. Yields {name, attrs, index, end} for opening
+// tags (end = index just past '>'). Closing tags are skipped; callers
+// locate inner content with indexOf on the lowercased doc.
+function scanTags(doc, lower) {
+  const tags = [];
+  let i = 0;
+  while (i < doc.length && tags.length < MAX_TAGS) {
+    const lt = doc.indexOf("<", i);
+    if (lt === -1) break;
+    const gt = doc.indexOf(">", lt + 1);
+    if (gt === -1) break;
+    if (gt - lt > MAX_ATTRS_LEN) { i = lt + 1; continue; } // not a real tag
+    const inner = doc.slice(lt + 1, gt);
+    const m = inner.match(/^([a-z][a-z0-9-]*)([\s\S]*)$/i);
+    if (m) {
+      tags.push({ name: m[1].toLowerCase(), attrs: m[2], index: lt, end: gt + 1 });
+    }
+    i = gt + 1;
+  }
+  return tags;
+}
+
+// Inner HTML of an element whose opening tag ends at `from`. The closing
+// tag search is window-bounded: an unbounded indexOf per element is
+// quadratic on pages full of unclosed anchors/labels. Elements whose
+// content runs past the window yield their first window of content and
+// no closeIndex (label-span detection then just misses that label).
+const INNER_WINDOW = 4096;
+function innerHtml(doc, lower, name, from) {
+  const windowEnd = Math.min(doc.length, from + INNER_WINDOW);
+  const rel = lower.slice(from, windowEnd).indexOf("</" + name);
+  if (rel === -1) {
+    // No closing tag in window: treat as unclosed, never borrow the
+    // following content as this element's text.
+    return { html: "", closeIndex: -1 };
+  }
+  const close = from + rel;
+  return { html: doc.slice(from, Math.min(close, from + 8000)), closeIndex: close };
+}
+
 const FILENAME_ALT_RE = /^[\w\- ]+\.(jpe?g|png|gif|webp|avif|svg)$/i;
 const GENERIC_ALT_RE = /^(image|img|photo|picture|product|thumbnail|banner|icon|logo|untitled|dsc[_-]?\d+|img[_-]?\d+|screenshot.*)$/i;
 
+const STATEMENT_WORD = "(?:statement|declaration|policy|erklärung|erklarung|verklaring|déclaration|declaración|declaracion)";
+const STATEMENT_PHRASE_RE = new RegExp(
+  "(?:accessibility|barrierefreiheit|accessibilité|accessibilite|accesibilidad|toegankelijkheid|tillgänglighet|tillganglighet)" +
+  "\\s*[-–—:]?\\s*" + STATEMENT_WORD +
+  "|barrierefreiheitserklärung|erklärung zur barrierefreiheit", "i");
+const STATEMENT_EXACT_LABELS = new Set([
+  "accessibility", "barrierefreiheit", "accessibilité", "accessibilite",
+  "accesibilidad", "toegankelijkheid", "tillgänglighet", "tillganglighet",
+]);
+const STATEMENT_PATH_RE = /^(accessibility|barrierefreiheit|accessibilite|accessibilité|accesibilidad|toegankelijkheid|tillganglighet|tillgänglighet)([-_](statement|declaration|policy|erklarung|erklärung|verklaring|declaracion|declaración))?(\.html?|\.php)?$/i;
+const STATEMENT_PATH_WORD_RE = /(statement|declaration|policy|erklarung|erklärung|verklaring)/i;
+const BLOG_SEGMENTS = new Set(["blog", "news", "article", "articles", "press", "stories", "journal"]);
+
+// A statement link must look like a statement page, not any page that
+// mentions accessibility: /blog/accessibility and /blog/accessibility-tips
+// do not count; /accessibility-statement, /pages/accessibility and a link
+// labelled "Accessibility statement" do.
+function isStatementLink(href, label, pageUrl) {
+  const text = (label || "").trim().toLowerCase();
+  const phrase = STATEMENT_PHRASE_RE.test(text);
+  const exact = STATEMENT_EXACT_LABELS.has(text);
+  if (!href || href.startsWith("#") || /^(mailto|tel|javascript):/i.test(href)) return false;
+  let path = "";
+  try {
+    path = new URL(href, pageUrl || "https://example.invalid/").pathname.toLowerCase();
+  } catch { return false; }
+  const segments = path.split("/").filter(Boolean).map((s) => {
+    try { return decodeURIComponent(s); } catch { return s; }
+  });
+  const last = segments[segments.length - 1] || "";
+  const bloggy = segments.some((s) => BLOG_SEGMENTS.has(s) || /^\d{4}$/.test(s));
+  const pathMatch = STATEMENT_PATH_RE.test(last);
+  const pathHasStatementWord = pathMatch && STATEMENT_PATH_WORD_RE.test(last);
+  if (bloggy) return pathHasStatementWord && (phrase || exact || pathHasStatementWord);
+  return phrase || (exact && pathMatch) || pathMatch;
+}
+
 /**
  * Pure, deterministic analysis of one HTML document.
- * Returns score (0-100, renormalised over applicable checks), findings,
- * coverage counts and limitations. No legal determination is made.
+ * Score is renormalised over sampled checks but capped when alt text or
+ * form labels could not be sampled, so an unsampled page cannot mint
+ * 100/100. Coverage is reported alongside the score, always.
  */
-export function analyzeHtml(html, pageUrl = "") {
-  const doc = stripNoise(String(html ?? ""));
+export function analyzeHtml(html, pageUrl = "", opts = {}) {
+  const raw = String(html ?? "");
+  const truncated = Boolean(opts.truncated) || raw.length > MAX_HTML_BYTES;
+  const doc = stripNoise(raw.slice(0, MAX_HTML_BYTES));
+  const lower = doc.toLowerCase();
+  const tags = scanTags(doc, lower);
   const findings = [];
   const add = (id, label, status, detail, weight, earned) =>
     findings.push({ id, label, status, detail, weight, earned: Math.round(earned * 10) / 10 });
 
+  // id -> accessible text (for aria-labelledby resolution)
+  const idText = new Map();
+  for (const t of tags) {
+    if (idText.size >= 4000) break;
+    const id = attr(t.attrs, "id");
+    if (!id || idText.has(id)) continue;
+    const aria = (attr(t.attrs, "aria-label") || "").trim();
+    if (aria) { idText.set(id, aria); continue; }
+    const nextLt = doc.indexOf("<", t.end);
+    const text = textOf(doc.slice(t.end, nextLt === -1 ? t.end + 500 : Math.min(nextLt, t.end + 500)));
+    idText.set(id, text);
+  }
+
   // Accessibility statement link
-  const anchors = [...doc.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi)];
+  const anchorTags = tags.filter((t) => t.name === "a");
   let statementHref = null;
-  for (const [, attrs, inner] of anchors) {
-    const href = attr(attrs, "href") || "";
-    const label = textOf(inner) + " " + (attr(attrs, "aria-label") || "");
-    if (STATEMENT_RE.test(label) || /accessibility|barrierefreiheit/i.test(href)) {
-      statementHref = href; break;
-    }
+  for (const t of anchorTags.slice(0, SAMPLE_CAPS.anchors)) {
+    const href = attr(t.attrs, "href") || "";
+    const { html: inner } = innerHtml(doc, lower, "a", t.end);
+    const label = textOf(inner) + " " + (attr(t.attrs, "aria-label") || "");
+    if (isStatementLink(href, label, pageUrl)) { statementHref = href; break; }
   }
   if (statementHref !== null) {
     add("statement", "Accessibility statement link", "pass",
-      "A statement link was detected on this page" + (statementHref ? " (" + statementHref.slice(0, 120) + ")" : "") + ". Its content was not assessed.", 20, 20);
+      "A statement link was detected on this page (" + statementHref.slice(0, 120) + "). Its content was not assessed.", 20, 20);
   } else {
     add("statement", "Accessibility statement link", "fail",
-      "No accessibility statement link was detected on this page. It may exist on another page or under a different label.", 20, 0);
+      "No accessibility statement link was detected on this page. Blog or news mentions of accessibility do not count; it may exist on another page or under a different label.", 20, 0);
   }
 
-  // Image alt coverage (sample = every <img> in the fetched document)
-  const imgs = [...doc.matchAll(/<img\b([^>]*)>/gi)].map((m) => m[1]);
-  let missingAlt = 0, emptyAlt = 0, weakAlt = 0, goodAlt = 0;
-  for (const attrs of imgs) {
-    const alt = attr(attrs, "alt");
-    if (alt === null) missingAlt++;
-    else if (alt.trim() === "") emptyAlt++;
-    else if (FILENAME_ALT_RE.test(alt.trim()) || GENERIC_ALT_RE.test(alt.trim())) weakAlt++;
-    else goodAlt++;
+  // Image alt coverage. Empty alt counts as missing unless the image is
+  // explicitly marked decorative (role="presentation"/"none" or
+  // aria-hidden="true"). Duplicated descriptive alt is penalised: only
+  // the first use of each alt text earns credit.
+  const imgTags = tags.filter((t) => t.name === "img");
+  const sampledImgs = imgTags.slice(0, SAMPLE_CAPS.images);
+  let missingAlt = 0, emptyAlt = 0, decorativeAlt = 0, weakAlt = 0, goodAlt = 0;
+  const altCounts = new Map();
+  for (const t of sampledImgs) {
+    const alt = attr(t.attrs, "alt");
+    const role = (attr(t.attrs, "role") || "").trim().toLowerCase();
+    const hidden = (attr(t.attrs, "aria-hidden") || "").trim().toLowerCase() === "true";
+    if (alt === null) { missingAlt++; continue; }
+    const trimmed = alt.trim();
+    if (trimmed === "") {
+      if (role === "presentation" || role === "none" || hidden) decorativeAlt++;
+      else emptyAlt++;
+    } else if (trimmed.length < 3 || FILENAME_ALT_RE.test(trimmed) || GENERIC_ALT_RE.test(trimmed)) {
+      weakAlt++;
+    } else {
+      goodAlt++;
+      const norm = trimmed.toLowerCase().replace(/\s+/g, " ");
+      altCounts.set(norm, (altCounts.get(norm) || 0) + 1);
+    }
   }
-  if (imgs.length === 0) {
+  let duplicateExcess = 0, duplicateGroups = 0;
+  for (const n of altCounts.values()) {
+    if (n > 1) { duplicateGroups++; duplicateExcess += n - 1; }
+  }
+  if (sampledImgs.length === 0) {
     add("alt", "Image alt text", "info", "No <img> elements were detected on this page, so alt coverage could not be sampled.", 0, 0);
   } else {
-    const usable = goodAlt + emptyAlt; // empty alt = deliberately decorative
-    const ratio = usable / imgs.length;
-    const status = missingAlt === 0 && weakAlt === 0 ? "pass" : ratio >= 0.8 ? "warn" : "fail";
+    const usable = (goodAlt - duplicateExcess) + decorativeAlt;
+    const ratio = usable / sampledImgs.length;
+    const status = ratio === 1 ? "pass" : ratio >= 0.8 ? "warn" : "fail";
     add("alt", "Image alt text", status,
-      imgs.length + " images sampled: " + goodAlt + " with descriptive alt, " + emptyAlt +
-      " empty (treated as decorative), " + weakAlt + " filename/generic alt, " + missingAlt + " with no alt attribute.",
-      25, 25 * Math.max(0, ratio - (weakAlt / imgs.length) * 0.5));
+      sampledImgs.length + " images sampled" +
+      (imgTags.length > sampledImgs.length ? " (of " + imgTags.length + " detected)" : "") + ": " +
+      goodAlt + " with descriptive alt" +
+      (duplicateExcess ? ", " + duplicateExcess + " of those duplicate another image's alt (" + duplicateGroups + " duplicated text(s))" : "") +
+      ", " + decorativeAlt + " empty and marked decorative, " + emptyAlt +
+      " empty without a decorative marker (counted as missing), " + weakAlt +
+      " filename/generic alt, " + missingAlt + " with no alt attribute.",
+      30, 30 * ratio);
   }
 
   // Heading order
-  const headings = [...doc.matchAll(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi)]
-    .map((m) => ({ level: Number(m[1]), text: textOf(m[2]) }));
+  const headingTags = tags.filter((t) => /^h[1-6]$/.test(t.name)).slice(0, SAMPLE_CAPS.headings);
+  const headings = headingTags.map((t) => ({
+    level: Number(t.name[1]),
+    text: textOf(innerHtml(doc, lower, t.name, t.end).html),
+  }));
   const h1s = headings.filter((h) => h.level === 1).length;
   let skips = 0;
   for (let i = 1; i < headings.length; i++) {
@@ -271,88 +496,116 @@ export function analyzeHtml(html, pageUrl = "") {
   }
   const emptyHeadings = headings.filter((h) => !h.text).length;
   if (headings.length === 0) {
-    add("headings", "Heading structure", "fail", "No headings were detected on this page.", 15, 0);
+    add("headings", "Heading structure", "fail", "No headings were detected on this page.", 10, 0);
   } else {
-    let earned = 15;
-    if (h1s === 0) earned -= 6; else if (h1s > 1) earned -= 3;
-    earned -= Math.min(6, skips * 2);
-    earned -= Math.min(3, emptyHeadings);
-    add("headings", "Heading structure", earned >= 13 ? "pass" : earned >= 8 ? "warn" : "fail",
+    let earned = 10;
+    if (h1s === 0) earned -= 4; else if (h1s > 1) earned -= 2;
+    earned -= Math.min(4, skips * 2);
+    earned -= Math.min(2, emptyHeadings);
+    add("headings", "Heading structure", earned >= 9 ? "pass" : earned >= 6 ? "warn" : "fail",
       headings.length + " headings detected, " + h1s + " × H1, " + skips + " skipped level(s), " + emptyHeadings + " empty heading(s).",
-      15, Math.max(0, earned));
+      10, Math.max(0, earned));
   }
 
-  // Form label basics
-  const labelFors = new Set(
-    [...doc.matchAll(/<label\b([^>]*)>/gi)].map((m) => attr(m[1], "for")).filter(Boolean));
-  const labelSpans = [...doc.matchAll(/<label\b[^>]*>([\s\S]*?)<\/label\s*>/gi)].map((m) => m[1]);
-  const wrappedIds = new Set();
-  const wrappedRaw = new Map(); // raw tag -> count (identical duplicates handled)
-  for (const span of labelSpans) {
-    for (const m of span.matchAll(/<(?:input|select|textarea)\b([^>]*)>/gi)) {
-      const id = attr(m[1], "id"); if (id) wrappedIds.add(id);
-      wrappedRaw.set(m[0], (wrappedRaw.get(m[0]) || 0) + 1);
+  // Form label basics. A title attribute alone is NOT a label, and
+  // aria-labelledby only counts when every referenced id exists and has
+  // text. Placeholder-only is reported separately.
+  const labelTags = tags.filter((t) => t.name === "label").slice(0, SAMPLE_CAPS.labels);
+  const labelFors = new Set(labelTags.map((t) => attr(t.attrs, "for")).filter(Boolean));
+  const labelSpans = [];
+  for (const t of labelTags) {
+    const { closeIndex } = innerHtml(doc, lower, "label", t.end);
+    if (closeIndex !== -1) labelSpans.push([t.index, closeIndex]);
+  }
+  const fieldTags = tags.filter((t) => {
+    if (!["input", "select", "textarea"].includes(t.name)) return false;
+    if (t.name !== "input") return true;
+    const type = (attr(t.attrs, "type") || "text").toLowerCase();
+    return !["hidden", "submit", "button", "reset", "image"].includes(type);
+  }).slice(0, SAMPLE_CAPS.fields);
+  let labelled = 0, placeholderOnly = 0, titleOnly = 0, danglingRefs = 0;
+  for (const t of fieldTags) {
+    const id = attr(t.attrs, "id");
+    const wrapped = labelSpans.some(([a, b]) => t.index > a && t.index < b);
+    const ariaLabel = (attr(t.attrs, "aria-label") || "").trim();
+    const labelledBy = (attr(t.attrs, "aria-labelledby") || "").trim();
+    let labelledByOk = false;
+    if (labelledBy) {
+      const ids = labelledBy.split(/\s+/);
+      labelledByOk = ids.every((x) => idText.has(x)) &&
+        ids.map((x) => idText.get(x)).join(" ").trim() !== "";
+      if (!labelledByOk) danglingRefs++;
     }
-  }
-  const fields = [...doc.matchAll(/<(input|select|textarea)\b([^>]*)>/gi)]
-    .filter(([, tag, attrs]) => {
-      if (tag.toLowerCase() !== "input") return true;
-      const type = (attr(attrs, "type") || "text").toLowerCase();
-      return !["hidden", "submit", "button", "reset", "image"].includes(type);
-    });
-  let labelled = 0, placeholderOnly = 0;
-  for (const [raw, , attrs] of fields) {
-    const id = attr(attrs, "id");
-    const wrappedCount = wrappedRaw.get(raw) || 0;
-    if (wrappedCount > 0) wrappedRaw.set(raw, wrappedCount - 1);
-    const hasLabel = wrappedCount > 0 || (id && (labelFors.has(id) || wrappedIds.has(id))) ||
-      (attr(attrs, "aria-label") || "").trim() !== "" ||
-      (attr(attrs, "aria-labelledby") || "").trim() !== "" ||
-      (attr(attrs, "title") || "").trim() !== "";
+    const hasLabel = wrapped || (id && labelFors.has(id)) || ariaLabel !== "" || labelledByOk;
     if (hasLabel) labelled++;
-    else if ((attr(attrs, "placeholder") || "").trim() !== "") placeholderOnly++;
+    else if ((attr(t.attrs, "placeholder") || "").trim() !== "") placeholderOnly++;
+    else if ((attr(t.attrs, "title") || "").trim() !== "") titleOnly++;
   }
-  if (fields.length === 0) {
+  if (fieldTags.length === 0) {
     add("labels", "Form labels", "info", "No form fields were detected on this page, so labelling could not be sampled. Checkout fields usually live on a separate page.", 0, 0);
   } else {
-    const ratio = labelled / fields.length;
+    const ratio = labelled / fieldTags.length;
     add("labels", "Form labels", ratio === 1 ? "pass" : ratio >= 0.7 ? "warn" : "fail",
-      fields.length + " form field(s) sampled: " + labelled + " with a detected label or accessible name, " +
-      placeholderOnly + " relying on placeholder text only, " + (fields.length - labelled - placeholderOnly) + " with neither detected.",
-      20, 20 * ratio);
+      fieldTags.length + " form field(s) sampled: " + labelled + " with a detected label or accessible name, " +
+      placeholderOnly + " relying on placeholder text only, " + titleOnly +
+      " relying on a title attribute only (not a label)" +
+      (danglingRefs ? ", " + danglingRefs + " with aria-labelledby pointing at missing or empty elements" : "") +
+      ", " + (fieldTags.length - labelled - placeholderOnly - titleOnly) + " with none detected.",
+      25, 25 * ratio);
   }
 
   // html lang
-  const langMatch = doc.match(/<html\b([^>]*)>/i);
-  const lang = langMatch ? attr(langMatch[1], "lang") : null;
+  const htmlTag = tags.find((t) => t.name === "html");
+  const lang = htmlTag ? attr(htmlTag.attrs, "lang") : null;
   if (lang && /^[a-z]{2,3}(-[a-z0-9]{2,8})*$/i.test(lang.trim())) {
-    add("lang", "Page language", "pass", 'html lang="' + lang.trim() + '" was detected.', 8, 8);
+    add("lang", "Page language", "pass", 'html lang="' + lang.trim() + '" was detected.', 5, 5);
   } else if (lang) {
-    add("lang", "Page language", "warn", 'html lang="' + lang.slice(0, 30) + '" was detected but does not look like a standard language tag.', 8, 4);
+    add("lang", "Page language", "warn", 'html lang="' + lang.slice(0, 30) + '" was detected but does not look like a standard language tag.', 5, 2.5);
   } else {
-    add("lang", "Page language", "fail", "No html lang attribute was detected. Screen readers use it to pick pronunciation rules.", 8, 0);
+    add("lang", "Page language", "fail", "No html lang attribute was detected. Screen readers use it to pick pronunciation rules.", 5, 0);
   }
 
   // Title + meta
-  const titleMatch = doc.match(/<title[^>]*>([\s\S]*?)<\/title\s*>/i);
-  const title = titleMatch ? textOf(titleMatch[1]) : "";
-  const metas = [...doc.matchAll(/<meta\b([^>]*)>/gi)].map((m) => m[1]);
-  const metaDesc = metas.find((a) => (attr(a, "name") || "").toLowerCase() === "description");
-  const metaViewport = metas.find((a) => (attr(a, "name") || "").toLowerCase() === "viewport");
+  const titleTag = tags.find((t) => t.name === "title");
+  const title = titleTag ? textOf(innerHtml(doc, lower, "title", titleTag.end).html) : "";
+  const metas = tags.filter((t) => t.name === "meta");
+  const metaDesc = metas.find((t) => (attr(t.attrs, "name") || "").toLowerCase() === "description");
+  const metaViewport = metas.find((t) => (attr(t.attrs, "name") || "").toLowerCase() === "viewport");
   let metaEarned = 0;
-  if (title.length >= 10) metaEarned += 6; else if (title.length > 0) metaEarned += 3;
-  if (metaDesc && (attr(metaDesc, "content") || "").trim().length >= 30) metaEarned += 3;
-  else if (metaDesc) metaEarned += 1.5;
-  if (metaViewport) metaEarned += 3;
-  add("meta", "Title & meta basics", metaEarned >= 10 ? "pass" : metaEarned >= 6 ? "warn" : "fail",
+  if (title.length >= 10) metaEarned += 5; else if (title.length > 0) metaEarned += 2.5;
+  if (metaDesc && (attr(metaDesc.attrs, "content") || "").trim().length >= 30) metaEarned += 2.5;
+  else if (metaDesc) metaEarned += 1;
+  if (metaViewport) metaEarned += 2.5;
+  add("meta", "Title & meta basics", metaEarned >= 8.5 ? "pass" : metaEarned >= 5 ? "warn" : "fail",
     (title ? 'Title detected ("' + title.slice(0, 80) + '"). ' : "No title was detected. ") +
     (metaDesc ? "Meta description detected. " : "No meta description was detected. ") +
     (metaViewport ? "Viewport meta detected." : "No viewport meta was detected."),
-    12, metaEarned);
+    10, metaEarned);
 
   const available = findings.reduce((s, f) => s + f.weight, 0);
   const earnedTotal = findings.reduce((s, f) => s + f.earned, 0);
-  const score = available > 0 ? Math.round((earnedTotal / available) * 100) : 0;
+  const altSampled = sampledImgs.length > 0;
+  const labelsSampled = fieldTags.length > 0;
+  // Renormalisation cap: unsampled alt/labels can never mint a perfect
+  // score. Each unsampled major check caps the score by 10 points.
+  const scoreCap = 100 - (altSampled ? 0 : 10) - (labelsSampled ? 0 : 10);
+  const renormalised = available > 0 ? Math.round((earnedTotal / available) * 100) : 0;
+  const score = Math.min(renormalised, scoreCap);
+
+  const limitations = [
+    "One page was fetched as static HTML. JavaScript-rendered content, other pages (including checkout), keyboard flow, focus order, colour contrast and screen-reader behaviour were not assessed.",
+    "Findings describe what was detected or not detected in the scanned page. They are a technical baseline signal, not a legal determination.",
+    "Empty alt attributes count as missing unless marked decorative with role=\"presentation\" or aria-hidden; whether decorative marking is correct needs human review.",
+  ];
+  if (!labelsSampled) {
+    limitations.push("No form fields were sampled on this page, so checkout labelling was not assessed and the score is capped at " + scoreCap + ".");
+  }
+  if (!altSampled) {
+    limitations.push("No images were sampled on this page, so alt-text coverage was not assessed and the score is capped at " + scoreCap + ".");
+  }
+  if (truncated) {
+    limitations.push("The page HTML exceeded " + Math.round(MAX_HTML_BYTES / 1024) + " KB; only the first part was analysed, so later content was not assessed.");
+  }
 
   return {
     score,
@@ -360,184 +613,265 @@ export function analyzeHtml(html, pageUrl = "") {
     findings,
     coverage: {
       pages_scanned: 1,
-      images_sampled: imgs.length,
+      images_sampled: sampledImgs.length,
+      images_detected: imgTags.length,
       headings_sampled: headings.length,
-      form_fields_sampled: fields.length,
-      links_sampled: anchors.length,
+      form_fields_sampled: fieldTags.length,
+      links_sampled: Math.min(anchorTags.length, SAMPLE_CAPS.anchors),
+      checks_weight_sampled: available,
+      checks_weight_total: 100,
+      coverage_percent: available,
+      score_cap: scoreCap,
+      score_capped: renormalised > scoreCap,
+      html_truncated: truncated,
     },
-    limitations: [
-      "One page was fetched as static HTML. JavaScript-rendered content, other pages (including checkout), keyboard flow, focus order, colour contrast and screen-reader behaviour were not assessed.",
-      "Findings describe what was detected or not detected in the scanned page. They are a technical baseline signal, not a legal determination.",
-      "Empty alt attributes were treated as deliberately decorative; whether that is correct needs human review.",
-    ],
+    limitations,
     disclaimer: "Continuous technical baseline monitoring. Not legal advice or a legal audit.",
   };
 }
 
-/* ---------------- guarded fetch ---------------- */
+/* ---------------- guarded fetch (one deadline for everything) ---------------- */
 
 async function fetchHtmlGuarded(startUrl) {
+  const deadline = Date.now() + FETCH_DEADLINE_MS;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_DEADLINE_MS);
+  const remaining = () => deadline - Date.now();
   let current = startUrl;
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
-    let res;
-    try {
-      res = await fetch(current.toString(), {
-        method: "GET",
-        redirect: "manual",
-        signal: ctrl.signal,
-        headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml" },
-      });
-    } catch (e) {
-      clearTimeout(timer);
-      return { ok: false, error: e && e.name === "AbortError" ? "fetch_timeout" : "fetch_failed" };
+  try {
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      if (remaining() <= 0) return { ok: false, error: "fetch_timeout" };
+      let res;
+      try {
+        res = await fetch(current.toString(), {
+          method: "GET",
+          redirect: "manual",
+          signal: ctrl.signal,
+          headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml" },
+        });
+      } catch (e) {
+        return { ok: false, error: (e && e.name === "AbortError") || remaining() <= 0 ? "fetch_timeout" : "fetch_failed" };
+      }
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const loc = res.headers.get("location");
+        try { if (res.body) await res.body.cancel(); } catch {}
+        if (!loc || hop === MAX_REDIRECTS) return { ok: false, error: "too_many_redirects" };
+        let next;
+        try { next = new URL(loc, current); } catch { return { ok: false, error: "invalid_redirect" }; }
+        const check = validateUrlForFetch(next.toString());
+        if (!check.ok) return { ok: false, error: "redirect_" + check.error };
+        current = check.url;
+        continue;
+      }
+      if (!res.ok) return { ok: false, error: "upstream_status_" + res.status };
+      const ctype = (res.headers.get("content-type") || "").toLowerCase();
+      if (ctype && !ctype.includes("text/html") && !ctype.includes("application/xhtml")) {
+        return { ok: false, error: "not_html" };
+      }
+      // Stream at most MAX_HTML_BYTES under the same deadline, so a
+      // slow-drip body cannot hold the invocation past FETCH_DEADLINE_MS
+      // and a huge page is truncated (disclosed), not fatal.
+      const reader = res.body && res.body.getReader ? res.body.getReader() : null;
+      if (!reader) {
+        let raceTimer;
+        const text = await Promise.race([
+          res.text(),
+          new Promise((_, reject) => { raceTimer = setTimeout(() => reject(new Error("deadline")), Math.max(1, remaining())); }),
+        ]).catch(() => null).finally(() => clearTimeout(raceTimer));
+        if (text === null) return { ok: false, error: "fetch_timeout" };
+        return {
+          ok: true,
+          html: text.slice(0, MAX_HTML_BYTES),
+          truncated: text.length > MAX_HTML_BYTES,
+          finalUrl: current.toString(),
+        };
+      }
+      const chunks = [];
+      let total = 0, truncated = false;
+      for (;;) {
+        if (remaining() <= 0) {
+          try { await reader.cancel(); } catch {}
+          return { ok: false, error: "fetch_timeout" };
+        }
+        let chunk;
+        let raceTimer;
+        try {
+          chunk = await Promise.race([
+            reader.read(),
+            new Promise((_, reject) => { raceTimer = setTimeout(() => reject(new Error("deadline")), Math.max(1, remaining())); }),
+          ]);
+        } catch {
+          try { await reader.cancel(); } catch {}
+          return { ok: false, error: "fetch_timeout" };
+        }
+        clearTimeout(raceTimer);
+        if (chunk.done) break;
+        const value = chunk.value;
+        if (total + value.byteLength > MAX_HTML_BYTES) {
+          chunks.push(value.slice(0, MAX_HTML_BYTES - total));
+          total = MAX_HTML_BYTES;
+          truncated = true;
+          try { await reader.cancel(); } catch {}
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+      const buf = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+      return {
+        ok: true,
+        html: new TextDecoder("utf-8", { fatal: false }).decode(buf),
+        truncated,
+        finalUrl: current.toString(),
+      };
     }
+    return { ok: false, error: "too_many_redirects" };
+  } finally {
     clearTimeout(timer);
-    if ([301, 302, 303, 307, 308].includes(res.status)) {
-      const loc = res.headers.get("location");
-      if (!loc || hop === MAX_REDIRECTS) return { ok: false, error: "too_many_redirects" };
-      let next;
-      try { next = new URL(loc, current); } catch { return { ok: false, error: "invalid_redirect" }; }
-      const check = validateUrlForFetch(next.toString());
-      if (!check.ok) return { ok: false, error: "redirect_" + check.error };
-      current = check.url;
-      continue;
-    }
-    if (!res.ok) return { ok: false, error: "upstream_status_" + res.status };
-    const ctype = (res.headers.get("content-type") || "").toLowerCase();
-    if (ctype && !ctype.includes("text/html") && !ctype.includes("application/xhtml")) {
-      return { ok: false, error: "not_html" };
-    }
-    const declared = Number(res.headers.get("content-length") || 0);
-    if (declared > MAX_HTML_BYTES) return { ok: false, error: "page_too_large" };
-    // Stream with a hard cap so a lying/absent content-length cannot blow memory.
-    const reader = res.body && res.body.getReader ? res.body.getReader() : null;
-    if (!reader) {
-      const text = await res.text();
-      if (text.length > MAX_HTML_BYTES) return { ok: false, error: "page_too_large" };
-      return { ok: true, html: text, finalUrl: current.toString() };
-    }
-    const chunks = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_HTML_BYTES) { try { await reader.cancel(); } catch {} return { ok: false, error: "page_too_large" }; }
-      chunks.push(value);
-    }
-    const buf = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
-    return { ok: true, html: new TextDecoder("utf-8", { fatal: false }).decode(buf), finalUrl: current.toString() };
   }
-  return { ok: false, error: "too_many_redirects" };
 }
 
-/* ---------------- Cache API rate limit + scan cache (0 KV) ---------------- */
+/* ---------------- rate limiting + scan cache (0 KV) ----------------
+ * Cache API counters are per-datacentre and read-modify-write racy, so a
+ * determined attacker rotating IPs/colos can exceed the nominal cap.
+ * This is abuse damping, not a hard quota (documented in README). When
+ * the Cache API is unavailable or errors, an in-isolate memory counter
+ * is used instead of failing open.
+ */
 
 function cacheAvailable() {
   return typeof caches !== "undefined" && caches && caches.default;
 }
 
-// Best-effort fixed-window counter. Cache API is per-datacentre and racy;
-// that is acceptable for abuse damping (not billing). IP is hashed, never stored raw.
-async function rateLimit(request, bucket, limit) {
-  if (!cacheAvailable()) return { allowed: true, remaining: limit };
-  const ip = request.headers.get("cf-connecting-ip") || "unknown";
-  const windowKey = Math.floor(Date.now() / 3600_000);
-  const id = (await sha256Hex(bucket + ":" + ip)).slice(0, 32);
-  const key = new Request("https://ratelimit.accessproof.internal/" + bucket + "/" + id + "/" + windowKey);
-  let count = 0;
-  try {
-    const hit = await caches.default.match(key);
-    if (hit) count = Number(await hit.text()) || 0;
-  } catch {}
-  count += 1;
-  try {
-    await caches.default.put(key, new Response(String(count), {
-      headers: { "Cache-Control": "public, max-age=3600" },
-    }));
-  } catch {}
-  return { allowed: count <= limit, remaining: Math.max(0, limit - count) };
+const memoryCounters = new Map();
+function memoryRateLimit(key, limit, windowSec) {
+  const now = Date.now();
+  if (memoryCounters.size > 5000) {
+    for (const [k, v] of memoryCounters) if (v.expires < now) memoryCounters.delete(k);
+  }
+  const entry = memoryCounters.get(key);
+  if (!entry || entry.expires < now) {
+    memoryCounters.set(key, { count: 1, expires: now + windowSec * 1000 });
+    return { allowed: 1 <= limit, remaining: Math.max(0, limit - 1) };
+  }
+  entry.count += 1;
+  return { allowed: entry.count <= limit, remaining: Math.max(0, limit - entry.count) };
 }
 
-async function scanCacheGet(urlString) {
-  if (!cacheAvailable()) return null;
-  const id = await sha256Hex(urlString);
+async function rateLimit(request, bucket, limit, opts = {}) {
+  const windowSec = opts.windowSec || 3600;
+  const identity = opts.identity ||
+    (request && request.headers.get("cf-connecting-ip")) || "unknown";
+  const windowKey = Math.floor(Date.now() / (windowSec * 1000));
+  const id = (await sha256Hex(bucket + ":" + identity)).slice(0, 32);
+  const memKey = bucket + "/" + id + "/" + windowKey;
+  if (!cacheAvailable()) return memoryRateLimit(memKey, limit, windowSec);
+  const key = new Request("https://ratelimit.accessproof.internal/" + memKey);
   try {
-    const hit = await caches.default.match(new Request("https://scan.accessproof.internal/" + id));
+    let count = 0;
+    const hit = await caches.default.match(key);
+    if (hit) count = Number(await hit.text()) || 0;
+    count += 1;
+    await caches.default.put(key, new Response(String(count), {
+      headers: { "Cache-Control": "public, max-age=" + windowSec },
+    }));
+    // Also bump the memory counter so a cache that silently drops writes
+    // in this colo still limits repeat callers hitting the same isolate.
+    const mem = memoryRateLimit(memKey, limit, windowSec);
+    return {
+      allowed: count <= limit && mem.allowed,
+      remaining: Math.min(Math.max(0, limit - count), mem.remaining),
+    };
+  } catch {
+    return memoryRateLimit(memKey, limit, windowSec);
+  }
+}
+
+async function scanCacheGet(cacheKey) {
+  if (!cacheAvailable()) return null;
+  const id = await sha256Hex(cacheKey);
+  try {
+    const hit = await caches.default.match(new Request("https://scan.accessproof.internal/v2/" + id));
     if (hit) return await hit.json();
   } catch {}
   return null;
 }
-async function scanCachePut(urlString, payload) {
+async function scanCachePut(cacheKey, payload, ttlS = SCAN_CACHE_TTL_S) {
   if (!cacheAvailable()) return;
-  const id = await sha256Hex(urlString);
+  const id = await sha256Hex(cacheKey);
   try {
     await caches.default.put(
-      new Request("https://scan.accessproof.internal/" + id),
+      new Request("https://scan.accessproof.internal/v2/" + id),
       new Response(JSON.stringify(payload), {
-        headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=" + SCAN_CACHE_TTL_S },
+        headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=" + ttlS },
       }));
   } catch {}
 }
 
-/* ---------------- Polar webhook verification ---------------- */
-
-async function hmacBytes(secretBytes, message) {
-  const key = await crypto.subtle.importKey("raw", secretBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(message)));
-}
-
-/**
- * Verify a Polar webhook. Supports Standard Webhooks signing
- * (webhook-id / webhook-timestamp / webhook-signature: "v1,<base64>",
- * secret "whsec_<base64>") and a plain hex/base64 HMAC of the raw body
- * (x-polar-signature / polar-signature) for robustness.
+/* ---------------- Polar webhook verification ----------------
+ * Standard Webhooks only: webhook-id + webhook-timestamp (5-minute
+ * window, enforced) + webhook-signature "v1,<base64 HMAC>" over
+ * "<id>.<timestamp>.<body>", secret "whsec_<base64>". The previous plain
+ * HMAC-of-body fallback was removed: it had no timestamp, so a captured
+ * signature replayed forever. Malformed secrets fail closed (401),
+ * never throw.
  */
 export async function verifyPolarSignature({ secret, headers, rawBody, nowSeconds }) {
-  if (!secret) return false;
-  const get = (n) => (typeof headers.get === "function" ? headers.get(n) : headers[n]) || "";
-  const sigHeader = get("webhook-signature") || get("x-polar-signature") || get("polar-signature");
-  if (!sigHeader) return false;
-  const id = get("webhook-id");
-  const ts = get("webhook-timestamp");
-  const candidates = sigHeader.split(/\s+/).map((part) => {
-    const comma = part.indexOf(",");
-    return comma >= 0 ? part.slice(comma + 1) : part;
-  }).filter(Boolean);
-  if (candidates.length === 0) return false;
-
-  const secretBytes = secret.startsWith("whsec_")
-    ? b64ToBytes(secret.slice("whsec_".length))
-    : enc.encode(secret);
-
-  if (id && ts) {
+  try {
+    if (!secret || typeof secret !== "string" || !secret.startsWith("whsec_")) return false;
+    let secretBytes;
+    try { secretBytes = b64ToBytes(secret.slice("whsec_".length)); } catch { return false; }
+    if (secretBytes.length < 8) return false;
+    const get = (n) => (typeof headers.get === "function" ? headers.get(n) : headers[n]) || "";
+    const id = get("webhook-id");
+    const ts = get("webhook-timestamp");
+    const sigHeader = get("webhook-signature");
+    if (!id || !ts || !sigHeader) return false;
     const tsNum = Number(ts);
     const now = nowSeconds ?? Math.floor(Date.now() / 1000);
     if (!Number.isFinite(tsNum) || Math.abs(now - tsNum) > 300) return false;
+    const candidates = sigHeader.split(/\s+/)
+      .filter((part) => part.startsWith("v1,"))
+      .map((part) => part.slice(3))
+      .filter(Boolean);
+    if (candidates.length === 0) return false;
     const expected = bytesToB64(await hmacBytes(secretBytes, id + "." + ts + "." + rawBody));
-    if (candidates.some((c) => timingSafeEqual(c, expected))) return true;
+    return candidates.some((c) => timingSafeEqual(c, expected));
+  } catch {
+    return false;
   }
-  const digest = await hmacBytes(secretBytes, rawBody);
-  const expectedHex = bytesToHex(digest);
-  const expectedB64 = bytesToB64(digest);
-  return candidates.some((c) => timingSafeEqual(c.toLowerCase(), expectedHex) || timingSafeEqual(c, expectedB64));
 }
 
-// Idempotency: in-memory only in v1 (per-isolate). TODO(D1): persist event
-// ids in D1 `webhook_events` when paid pilots start, so replays across
-// isolates/datacentres are also deduplicated.
+// Idempotency: in-isolate set + Cache API (cross-isolate in a colo) +
+// D1 webhook_events when bound (cross-colo). First writer wins.
 const seenEventIds = new Set();
-function markEventSeen(id) {
-  if (!id) return false;
-  if (seenEventIds.has(id)) return true;
-  seenEventIds.add(id);
-  if (seenEventIds.size > 1000) {
-    const first = seenEventIds.values().next().value;
-    seenEventIds.delete(first);
+async function markEventSeen(env, eventId, type) {
+  if (!eventId) return false;
+  if (seenEventIds.has(eventId)) return true;
+  seenEventIds.add(eventId);
+  if (seenEventIds.size > 1000) seenEventIds.delete(seenEventIds.values().next().value);
+  if (env && env.DB) {
+    try {
+      const res = await env.DB.prepare(
+        "INSERT OR IGNORE INTO webhook_events (event_id, received_at, type) VALUES (?, ?, ?)"
+      ).bind(eventId, new Date().toISOString(), type || "").run();
+      const changes = res && res.meta ? res.meta.changes : null;
+      if (changes === 0) return true;
+      if (changes !== null) return false;
+    } catch { /* fall through to cache */ }
+  }
+  if (cacheAvailable()) {
+    const id = await sha256Hex("webhook:" + eventId);
+    const key = new Request("https://webhook.accessproof.internal/" + id);
+    try {
+      const hit = await caches.default.match(key);
+      if (hit) return true;
+      await caches.default.put(key, new Response("1", {
+        headers: { "Cache-Control": "public, max-age=604800" },
+      }));
+    } catch {}
   }
   return false;
 }
@@ -553,20 +887,63 @@ async function telegramAlert(env, text) {
   } catch { /* never surface token-bearing errors */ }
 }
 
-/* ---------------- badge ---------------- */
+/* ---------------- signed badge ----------------
+ * /badge.svg only serves badges signed with env.BADGE_SECRET (HMAC over
+ * score + date + host + coverage). Without the secret the route is 503;
+ * an unsigned or tampered badge is 403. A forged score=100 cannot pass.
+ */
 
-export function badgeSvg(scoreRaw, dateRaw) {
+function validBadgeParams(scoreRaw, dateRaw, hostRaw, covRaw) {
+  const score = Number(scoreRaw);
+  const cov = Number(covRaw);
+  const date = String(dateRaw || "");
+  const host = String(hostRaw || "").toLowerCase();
+  if (!Number.isInteger(score) || score < 0 || score > 100) return null;
+  if (!Number.isInteger(cov) || cov < 0 || cov > 100) return null;
+  const dm = date.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!dm) return null;
+  const d = new Date(Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3])));
+  if (d.getUTCFullYear() !== Number(dm[1]) || d.getUTCMonth() !== Number(dm[2]) - 1 ||
+      d.getUTCDate() !== Number(dm[3])) return null;
+  if (Number(dm[1]) < 2020 || d.getTime() > Date.now() + 86400_000) return null;
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(host) || host.length > 253) return null;
+  return { score, date, host, cov };
+}
+
+export async function signBadgeParams(env, { score, date, host, cov }) {
+  if (!env || !env.BADGE_SECRET) return null;
+  const payload = "v1." + score + "." + date + "." + host + "." + cov;
+  return bytesToB64Url(await hmacBytes(enc.encode(env.BADGE_SECRET), payload));
+}
+
+async function signedBadgeUrl(env, result, finalUrl) {
+  if (!env || !env.BADGE_SECRET) return null;
+  let host = "";
+  try { host = new URL(finalUrl).hostname.toLowerCase(); } catch { return null; }
+  const date = new Date().toISOString().slice(0, 10);
+  const cov = result.coverage ? result.coverage.coverage_percent : 0;
+  const sig = await signBadgeParams(env, { score: result.score, date, host, cov });
+  if (!sig) return null;
+  return "/badge.svg?score=" + result.score + "&date=" + date +
+    "&host=" + encodeURIComponent(host) + "&cov=" + cov + "&sig=" + sig;
+}
+
+export function badgeSvg(scoreRaw, dateRaw, hostRaw = "", covRaw = 100) {
   let score = Number(scoreRaw);
   if (!Number.isFinite(score)) score = 0;
   score = Math.max(0, Math.min(100, Math.round(score)));
   const today = new Date().toISOString().slice(0, 10);
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(dateRaw || "")) ? String(dateRaw) : today;
+  const host = String(hostRaw || "").slice(0, 32);
+  const cov = Math.max(0, Math.min(100, Math.round(Number(covRaw) || 0)));
   const color = score >= 80 ? "#0F766E" : score >= 55 ? "#B45309" : "#B91C1C";
   const label = "AccessProof baseline";
-  const value = score + "/100 · " + date;
-  const w1 = 148, w2 = 118, w = w1 + w2;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="28" role="img" aria-label="${label}: ${escapeHtml(value)}">
-<title>${label}: ${escapeHtml(value)}</title>
+  const value = score + "/100 · " + date + (host ? " · " + host : "") + (cov < 100 ? " · cov " + cov + "%" : "");
+  const w1 = 148;
+  const w2 = Math.max(118, Math.ceil(value.length * 6.6) + 18);
+  const w = w1 + w2;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="28" role="img" aria-label="${escapeHtml(label + ": " + value)}">
+<title>${escapeHtml(label + ": " + value)}</title>
 <rect width="${w}" height="28" rx="6" fill="#0B0D12"/>
 <rect x="${w1}" width="${w2}" height="28" rx="6" fill="${color}"/>
 <rect x="${w1}" width="6" height="28" fill="${color}"/>
@@ -577,9 +954,127 @@ export function badgeSvg(scoreRaw, dateRaw) {
 </svg>`;
 }
 
-/* ---------------- landing page ---------------- */
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="11" fill="#0B0D12"/><path d="M24 7 L37 12 V23 C37 32 31.5 38 24 40 C16.5 38 11 32 11 23 V12 Z" fill="none" stroke="#FFFFFF" stroke-width="3"/><path d="M17.5 24.5 L22 29 L31 19.5" fill="none" stroke="#2DD4BF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+/* ---------------- landing + legal pages ---------------- */
 
 const SHIELD_SVG = `<svg class="mark" viewBox="0 0 256 256" aria-hidden="true" focusable="false"><rect width="256" height="256" rx="57.6" fill="#0B0D12"/><path fill-rule="evenodd" fill="#FFFFFF" d="M56 168 L56 124 A72 72 0 0 1 200 124 L200 168 L172 208 L128 184 L84 208 Z M84 176 L84 124 A44 44 0 0 1 172 124 L172 176 L128 152 Z"/><path d="M105 133 L122 150 L153 110" fill="none" stroke="#2F7DFF" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+// Shared CSS. --accent is text/link colour; --btn is the filled-button
+// background, chosen so white button text passes WCAG AA (>=4.5:1) in
+// both modes (light #1D4ED8 ≈ 6.2:1, dark #2563EB ≈ 5.2:1).
+function pageCss() {
+  return `:root{--bg:#F7F5F0;--surface:#FFFFFF;--ink:#0B0D12;--muted:#4B5563;--line:#E2DED3;--accent:#1D4ED8;--btn:#1D4ED8;--btn-ink:#FFFFFF;--warn:#B45309;--fail:#B91C1C;--chip:#EFEBE0;--shadow:0 1px 2px rgba(11,13,18,.06),0 12px 32px -12px rgba(11,13,18,.18)}
+@media(prefers-color-scheme:dark){:root{--bg:#0B0D12;--surface:#12151C;--ink:#F4F2EC;--muted:#9AA3B2;--line:#232936;--accent:#7FB0FF;--btn:#2563EB;--btn-ink:#FFFFFF;--warn:#F59E0B;--fail:#F87171;--chip:#1A1F29;--shadow:0 1px 2px rgba(0,0,0,.4),0 16px 40px -16px rgba(0,0,0,.7)}}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
+a{color:var(--accent);text-underline-offset:3px}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px;border-radius:4px}
+.skip{position:absolute;left:-9999px;top:0;background:var(--btn);color:var(--btn-ink);padding:10px 16px;z-index:20;border-radius:0 0 10px 0}
+.skip:focus{left:0}
+.wrap{max-width:1060px;margin:0 auto;padding:0 20px}
+header{position:sticky;top:0;z-index:10;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.nav{display:flex;align-items:center;gap:12px;padding:14px 0;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;font-weight:750;letter-spacing:-.02em;color:var(--ink);text-decoration:none;font-size:18px}
+.mark{width:30px;height:30px;flex:none}
+.brand small{font-weight:550;color:var(--muted);letter-spacing:0}
+.nav nav{margin-left:auto;display:flex;gap:20px;font-size:14.5px;flex-wrap:wrap}
+.nav nav a{color:var(--muted);text-decoration:none;font-weight:600}
+.nav nav a:hover{color:var(--ink)}
+@media(max-width:640px){.nav nav a:not(.cta-link){display:none}}
+.hero{padding:64px 0 40px}
+.eyebrow{display:inline-flex;gap:8px;align-items:center;font-size:12.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--accent);border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:6px 12px}
+h1{font-size:clamp(34px,6vw,58px);line-height:1.04;letter-spacing:-.032em;margin:22px 0 16px;max-width:15ch}
+h1 em{font-style:normal;color:var(--accent)}
+.lede{font-size:clamp(17px,2.4vw,20px);color:var(--muted);max-width:62ch;margin:0 0 30px}
+.grader{background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);padding:22px}
+.grader label{font-weight:700;display:block;margin-bottom:8px}
+.grader .row{display:flex;gap:10px}
+.grader input{flex:1;min-width:0;font:inherit;padding:14px 16px;border:1.5px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink)}
+.grader input::placeholder{color:var(--muted)}
+button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:14px 22px;background:var(--btn);color:var(--btn-ink);cursor:pointer;transition:transform .12s ease,filter .12s ease}
+button:hover{filter:brightness(1.07)}
+button:active{transform:translateY(1px) scale(.99)}
+button[disabled]{opacity:.55;cursor:wait}
+.hint{font-size:13.5px;color:var(--muted);margin:10px 0 0;overflow-wrap:anywhere}
+@media(max-width:560px){.grader .row{flex-direction:column}button{width:100%}}
+.result{margin-top:20px;border-top:1px solid var(--line);padding-top:20px}
+.result[hidden]{display:none}
+.score-row{display:flex;gap:20px;align-items:center;flex-wrap:wrap}
+.score{font-size:56px;font-weight:800;letter-spacing:-.04em;line-height:1}
+.score small{font-size:20px;color:var(--muted);font-weight:650}
+.bar{height:10px;background:var(--chip);border-radius:999px;overflow:hidden;flex:1;min-width:160px}
+.bar i{display:block;height:100%;width:0;background:var(--btn);border-radius:999px;transition:width .7s cubic-bezier(.22,1,.36,1)}
+.coverage{font-weight:700;margin-top:14px;overflow-wrap:anywhere}
+.coverage span{color:var(--muted);font-weight:550}
+.findings{list-style:none;margin:18px 0 0;padding:0;display:grid;gap:10px}
+.findings li{display:flex;gap:12px;border:1px solid var(--line);border-radius:12px;padding:13px 15px;background:var(--bg);overflow-wrap:anywhere}
+.tag{flex:none;height:fit-content;font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;padding:3px 8px;border-radius:999px;border:1px solid var(--line)}
+.tag.pass{color:var(--accent)} .tag.warn{color:var(--warn)} .tag.fail{color:var(--fail)} .tag.info{color:var(--muted)}
+.findings b{display:block}
+.findings p{margin:2px 0 0;color:var(--muted);font-size:14.5px}
+.limits{font-size:13.5px;color:var(--muted);margin-top:16px}
+.limits li{margin:4px 0}
+.share{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;align-items:center}
+.share code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--chip);padding:8px 10px;border-radius:8px;overflow-wrap:anywhere}
+.share button{background:var(--chip);color:var(--ink);padding:9px 14px;font-size:14px;width:auto}
+.error{color:var(--fail);font-weight:650;margin-top:14px}
+section{padding:52px 0}
+h2{font-size:clamp(26px,4vw,36px);letter-spacing:-.025em;line-height:1.12;margin:0 0 12px}
+.sub{color:var(--muted);max-width:66ch;margin:0 0 30px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+@media(max-width:820px){.grid{grid-template-columns:1fr}}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:22px;transition:transform .15s ease,box-shadow .15s ease}
+.card:hover{transform:translateY(-2px);box-shadow:var(--shadow)}
+.card .num{font:700 13px ui-monospace,Menlo,monospace;color:var(--accent)}
+.card h3{margin:8px 0 8px;font-size:19px;letter-spacing:-.015em}
+.card p{margin:0;color:var(--muted);font-size:15px}
+.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:16px;background:var(--surface)}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th,td{text-align:left;padding:13px 16px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
+th{font-size:12.5px;letter-spacing:.07em;text-transform:uppercase;color:var(--muted)}
+tr:last-child td{border-bottom:0}
+td:first-child{font-weight:650}
+.toggle{display:inline-flex;background:var(--chip);border-radius:999px;padding:4px;gap:4px;margin-bottom:22px}
+.toggle button{background:transparent;color:var(--muted);padding:8px 18px;border-radius:999px;width:auto}
+.toggle button[aria-pressed="true"]{background:var(--surface);color:var(--ink);box-shadow:var(--shadow)}
+.plans{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:720px){.plans{grid-template-columns:1fr}}
+.plan{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:26px}
+.plan.featured{border:2px solid var(--accent)}
+.plan h3{margin:0;font-size:20px}
+.price{font-size:44px;font-weight:800;letter-spacing:-.035em;margin:12px 0 2px}
+.price small{font-size:16px;color:var(--muted);font-weight:600}
+.plan ul{margin:16px 0 22px;padding-left:20px;color:var(--muted)}
+.plan li{margin:7px 0}
+.plan a.buy{display:block;text-align:center;text-decoration:none;font-weight:750;background:var(--btn);color:var(--btn-ink);border-radius:12px;padding:14px;transition:transform .12s ease,filter .12s ease}
+.plan a.buy:hover{filter:brightness(1.07)}
+.plan a.buy:active{transform:translateY(1px)}
+details{border:1px solid var(--line);border-radius:14px;background:var(--surface);padding:16px 20px;margin-bottom:10px}
+summary{font-weight:700;cursor:pointer}
+details p{color:var(--muted);margin:10px 0 2px}
+footer{border-top:1px solid var(--line);padding:34px 0 44px;color:var(--muted);font-size:14px}
+footer .brand{font-size:16px;margin-bottom:10px}
+footer nav{display:flex;gap:18px;flex-wrap:wrap;margin:12px 0}
+.legal{max-width:760px}
+.legal h1{font-size:clamp(30px,5vw,42px);max-width:none}
+.legal h2{font-size:22px;margin-top:34px}
+.legal p,.legal li{color:var(--muted)}
+.legal strong{color:var(--ink)}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}`;
+}
+
+function footerHtml() {
+  return `<footer><div class="wrap">
+<a class="brand" href="/">${SHIELD_SVG}AccessProof</a>
+<p>${ENTITY} · <a href="mailto:${CONTACT}">${CONTACT}</a></p>
+<nav aria-label="Legal">
+<a href="/terms">Terms</a><a href="/privacy">Privacy</a><a href="/refunds">Refunds</a><a href="/evidence/sample">Sample evidence pack</a><a href="${PLUGIN_REPO_URL}">Plugin on GitHub</a>
+</nav>
+<p>Continuous technical baseline monitoring. Not legal advice or a legal audit.</p>
+</div></footer>`;
+}
 
 function landingHtml(origin, nonce) {
   const jsonLd = JSON.stringify({
@@ -593,15 +1088,15 @@ function landingHtml(origin, nonce) {
         url: origin + "/",
         description: "Audits a WooCommerce catalog and checkout for accessibility technical-baseline gaps — product image alt text, checkout labels, heading order and accessibility-statement presence — with dated evidence packs and drift monitoring. Continuous technical baseline monitoring. Not legal advice or a legal audit.",
         offers: [
-          { "@type": "Offer", name: "Store", price: "29", priceCurrency: "USD", url: origin + "/#pricing" },
-          { "@type": "Offer", name: "Agency", price: "79", priceCurrency: "USD", url: origin + "/#pricing" },
+          { "@type": "Offer", name: "Store (founding pilot)", price: "29", priceCurrency: "USD", url: origin + "/#pricing", availability: "https://schema.org/PreOrder" },
+          { "@type": "Offer", name: "Agency (founding pilot)", price: "79", priceCurrency: "USD", url: origin + "/#pricing", availability: "https://schema.org/PreOrder" },
         ],
         author: { "@type": "Organization", name: "OmniLertLab", email: CONTACT },
       },
       {
         "@type": "FAQPage",
         mainEntity: [
-          { "@type": "Question", name: "What does the free grader check?", acceptedAnswer: { "@type": "Answer", text: "One page, fetched as static HTML: accessibility-statement link presence, image alt-text coverage, heading order, form label basics, page language, and title/meta basics. Findings are reported as detected or not detected, with coverage and limitations." } },
+          { "@type": "Question", name: "What does the free grader check?", acceptedAnswer: { "@type": "Answer", text: "One page, fetched as static HTML: accessibility-statement link presence, image alt-text coverage, heading order, form label basics, page language, and title/meta basics. Findings are reported as detected or not detected, with coverage and limitations. The score is capped when alt text or form labels could not be sampled on the page." } },
           { "@type": "Question", name: "Does AccessProof certify my store?", acceptedAnswer: { "@type": "Answer", text: "No. AccessProof is continuous technical baseline monitoring and dated evidence. It is not legal advice or a legal audit, and no automated check can assess keyboard flow, contrast in context, or screen-reader experience." } },
           { "@type": "Question", name: "What does the paid plan add?", acceptedAnswer: { "@type": "Answer", text: "Weekly re-scans, drift alerts when new products or images break your baseline, and a dated evidence pack: findings, fixes, statement version, scan history and manual-review items." } },
         ],
@@ -621,102 +1116,13 @@ function landingHtml(origin, nonce) {
 <meta property="og:description" content="Check your store's accessibility technical baseline in seconds. Dated evidence, drift alerts, honest limitations.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="${origin}/">
+<meta property="og:image" content="${origin}/favicon.ico">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='11' fill='%230B0D12'/%3E%3Cpath d='M24 7 L37 12 V23 C37 32 31.5 38 24 40 C16.5 38 11 32 11 23 V12 Z' fill='none' stroke='%23FFFFFF' stroke-width='3'/%3E%3Cpath d='M17.5 24.5 L22 29 L31 19.5' fill='none' stroke='%232DD4BF' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <script type="application/ld+json">${jsonLd}</script>
-<style nonce="${nonce}">
-:root{--bg:#F7F5F0;--surface:#FFFFFF;--ink:#0B0D12;--muted:#4B5563;--line:#E2DED3;--accent:#1D4ED8;--accent-ink:#FFFFFF;--warn:#B45309;--fail:#B91C1C;--chip:#EFEBE0;--shadow:0 1px 2px rgba(11,13,18,.06),0 12px 32px -12px rgba(11,13,18,.18)}
-@media(prefers-color-scheme:dark){:root{--bg:#0B0D12;--surface:#12151C;--ink:#F4F2EC;--muted:#9AA3B2;--line:#232936;--accent:#2F7DFF;--accent-ink:#FFFFFF;--warn:#F59E0B;--fail:#F87171;--chip:#1A1F29;--shadow:0 1px 2px rgba(0,0,0,.4),0 16px 40px -16px rgba(0,0,0,.7)}}
-*{box-sizing:border-box}
-html{scroll-behavior:smooth}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
-a{color:var(--accent);text-underline-offset:3px}
-:focus-visible{outline:3px solid var(--accent);outline-offset:2px;border-radius:4px}
-.wrap{max-width:1060px;margin:0 auto;padding:0 20px}
-header{position:sticky;top:0;z-index:10;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
-.nav{display:flex;align-items:center;gap:12px;padding:14px 0}
-.brand{display:flex;align-items:center;gap:10px;font-weight:750;letter-spacing:-.02em;color:var(--ink);text-decoration:none;font-size:18px}
-.mark{width:30px;height:30px;flex:none}
-.brand small{font-weight:550;color:var(--muted);letter-spacing:0}
-.nav nav{margin-left:auto;display:flex;gap:20px;font-size:14.5px}
-.nav nav a{color:var(--muted);text-decoration:none;font-weight:600}
-.nav nav a:hover{color:var(--ink)}
-@media(max-width:640px){.nav nav a:not(.cta-link){display:none}}
-.hero{padding:64px 0 40px}
-.eyebrow{display:inline-flex;gap:8px;align-items:center;font-size:12.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--accent);border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:6px 12px}
-h1{font-size:clamp(34px,6vw,58px);line-height:1.04;letter-spacing:-.032em;margin:22px 0 16px;max-width:15ch}
-h1 em{font-style:normal;color:var(--accent)}
-.lede{font-size:clamp(17px,2.4vw,20px);color:var(--muted);max-width:62ch;margin:0 0 30px}
-.grader{background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);padding:22px}
-.grader label{font-weight:700;display:block;margin-bottom:8px}
-.grader .row{display:flex;gap:10px}
-.grader input{flex:1;min-width:0;font:inherit;padding:14px 16px;border:1.5px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink)}
-.grader input::placeholder{color:var(--muted)}
-button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:14px 22px;background:var(--accent);color:var(--accent-ink);cursor:pointer;transition:transform .12s ease,filter .12s ease}
-button:hover{filter:brightness(1.07)}
-button:active{transform:translateY(1px) scale(.99)}
-button[disabled]{opacity:.55;cursor:wait}
-.hint{font-size:13.5px;color:var(--muted);margin:10px 0 0}
-@media(max-width:560px){.grader .row{flex-direction:column}button{width:100%}}
-.result{margin-top:20px;border-top:1px solid var(--line);padding-top:20px}
-.result[hidden]{display:none}
-.score-row{display:flex;gap:20px;align-items:center;flex-wrap:wrap}
-.score{font-size:56px;font-weight:800;letter-spacing:-.04em;line-height:1}
-.score small{font-size:20px;color:var(--muted);font-weight:650}
-.bar{height:10px;background:var(--chip);border-radius:999px;overflow:hidden;flex:1;min-width:160px}
-.bar i{display:block;height:100%;width:0;background:var(--accent);border-radius:999px;transition:width .7s cubic-bezier(.22,1,.36,1)}
-.findings{list-style:none;margin:18px 0 0;padding:0;display:grid;gap:10px}
-.findings li{display:flex;gap:12px;border:1px solid var(--line);border-radius:12px;padding:13px 15px;background:var(--bg)}
-.tag{flex:none;height:fit-content;font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;padding:3px 8px;border-radius:999px;border:1px solid var(--line)}
-.tag.pass{color:var(--accent)} .tag.warn{color:var(--warn)} .tag.fail{color:var(--fail)} .tag.info{color:var(--muted)}
-.findings b{display:block}
-.findings p{margin:2px 0 0;color:var(--muted);font-size:14.5px}
-.limits{font-size:13.5px;color:var(--muted);margin-top:16px}
-.limits li{margin:4px 0}
-.share{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;align-items:center}
-.share code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--chip);padding:8px 10px;border-radius:8px;overflow-wrap:anywhere}
-.share button{background:var(--chip);color:var(--ink);padding:9px 14px;font-size:14px}
-.error{color:var(--fail);font-weight:650;margin-top:14px}
-section{padding:52px 0}
-h2{font-size:clamp(26px,4vw,36px);letter-spacing:-.025em;line-height:1.12;margin:0 0 12px}
-.sub{color:var(--muted);max-width:66ch;margin:0 0 30px}
-.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
-@media(max-width:820px){.grid{grid-template-columns:1fr}}
-.card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:22px;transition:transform .15s ease,box-shadow .15s ease}
-.card:hover{transform:translateY(-2px);box-shadow:var(--shadow)}
-.card .num{font:700 13px ui-monospace,Menlo,monospace;color:var(--accent)}
-.card h3{margin:8px 0 8px;font-size:19px;letter-spacing:-.015em}
-.card p{margin:0;color:var(--muted);font-size:15px}
-table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--line);border-radius:16px;overflow:hidden;font-size:15px}
-th,td{text-align:left;padding:13px 16px;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-size:12.5px;letter-spacing:.07em;text-transform:uppercase;color:var(--muted)}
-tr:last-child td{border-bottom:0}
-td:first-child{font-weight:650;white-space:nowrap}
-@media(max-width:560px){td:first-child{white-space:normal}}
-.toggle{display:inline-flex;background:var(--chip);border-radius:999px;padding:4px;gap:4px;margin-bottom:22px}
-.toggle button{background:transparent;color:var(--muted);padding:8px 18px;border-radius:999px;width:auto}
-.toggle button[aria-pressed="true"]{background:var(--surface);color:var(--ink);box-shadow:var(--shadow)}
-.plans{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-@media(max-width:720px){.plans{grid-template-columns:1fr}}
-.plan{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:26px}
-.plan.featured{border:2px solid var(--accent)}
-.plan h3{margin:0;font-size:20px}
-.price{font-size:44px;font-weight:800;letter-spacing:-.035em;margin:12px 0 2px}
-.price small{font-size:16px;color:var(--muted);font-weight:600}
-.plan ul{margin:16px 0 22px;padding-left:20px;color:var(--muted)}
-.plan li{margin:7px 0}
-.plan a.buy{display:block;text-align:center;text-decoration:none;font-weight:750;background:var(--accent);color:var(--accent-ink);border-radius:12px;padding:14px;transition:transform .12s ease,filter .12s ease}
-.plan a.buy:hover{filter:brightness(1.07)}
-.plan a.buy:active{transform:translateY(1px)}
-.todo{font-size:12.5px;color:var(--warn);font-weight:650;text-align:center;margin:10px 0 0}
-details{border:1px solid var(--line);border-radius:14px;background:var(--surface);padding:16px 20px;margin-bottom:10px}
-summary{font-weight:700;cursor:pointer}
-details p{color:var(--muted);margin:10px 0 2px}
-footer{border-top:1px solid var(--line);padding:34px 0 44px;color:var(--muted);font-size:14px}
-footer .brand{font-size:16px;margin-bottom:10px}
-@media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
-</style>
+<style nonce="${nonce}">${pageCss()}</style>
 </head>
 <body>
+<a class="skip" href="#grader">Skip to the free grader</a>
 <header><div class="wrap nav">
 <a class="brand" href="/">${SHIELD_SVG}AccessProof <small>for WooCommerce</small></a>
 <nav aria-label="Primary">
@@ -734,18 +1140,19 @@ footer .brand{font-size:16px;margin-bottom:10px}
 <form id="scan-form">
 <label for="scan-url">Check a store page — free, zero-login</label>
 <div class="row">
-<input id="scan-url" name="url" type="url" inputmode="url" autocomplete="url" placeholder="https://your-store.example/" required>
+<input id="scan-url" name="url" type="text" inputmode="url" autocomplete="url" placeholder="your-store.example or https://your-store.example/" required>
 <button type="submit" id="scan-btn">Run check</button>
 </div>
-<p class="hint">One page, fetched as static HTML. Findings say what was detected or not detected — with coverage and limitations on every result.</p>
+<p class="hint">One page, fetched as static HTML. Findings say what was detected or not detected — with coverage and limitations on every result. The score is capped when alt text or form labels could not be sampled, so an unsampled page cannot score 100.</p>
 </form>
 <p class="error" id="scan-error" role="alert" hidden></p>
-<div class="result" id="scan-result" hidden aria-live="polite">
+<div class="result" id="scan-result" hidden aria-live="polite" tabindex="-1">
 <div class="score-row">
 <div class="score"><span id="score-num">–</span><small>/100</small></div>
-<div class="bar" role="img" aria-label="Baseline score bar"><i id="score-bar"></i></div>
+<div class="bar" role="progressbar" id="score-bar-wrap" aria-label="Baseline score" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="score-bar"></i></div>
 <div id="score-meta" class="hint"></div>
 </div>
+<p class="coverage" id="coverage-line"></p>
 <ul class="findings" id="findings"></ul>
 <div class="limits"><strong>Coverage &amp; limitations</strong><ul id="limits"></ul></div>
 <div class="share">
@@ -760,28 +1167,28 @@ footer .brand{font-size:16px;margin-bottom:10px}
 <h2>Three layers, one honest trail</h2>
 <p class="sub">The free plugin does the catalog work inside wp-admin. The paid service watches for drift and keeps the dated record — the part that matters when someone asks what your store looked like, and when.</p>
 <div class="grid">
-<article class="card"><span class="num">01 · FREE PLUGIN</span><h3>Audit the catalog, fix in place</h3><p>Missing, filename-only, duplicated and title-repeated alt text across products and variations; checkout label and error basics; heading order; icon-only controls; statement presence. Merchant-approved alt drafts from product attributes — you approve every word.</p></article>
+<article class="card"><span class="num">01 · FREE PLUGIN</span><h3>Audit the catalog, fix in place</h3><p>Missing, filename-only, duplicated and title-repeated alt text across products and variations; checkout label and error basics; heading order; icon-only controls; statement presence. Merchant-approved alt drafts from product attributes — you approve every word.</p><p style="margin-top:12px"><a href="${PLUGIN_REPO_URL}">Get the plugin on GitHub</a></p></article>
 <article class="card"><span class="num">02 · STATEMENT</span><h3>Generated from findings</h3><p>Your accessibility statement is drafted from what was actually detected, including unresolved manual-review items. No boilerplate claiming more than the scan supports.</p></article>
-<article class="card"><span class="num">03 · MONITORING</span><h3>Drift alerts + evidence</h3><p>Weekly re-scans catch new products and images breaking your baseline. Every scan, fix and statement version lands in a dated evidence pack you can hand to a client, a marketplace, or an authority.</p></article>
+<article class="card"><span class="num">03 · MONITORING</span><h3>Drift alerts + evidence</h3><p>Weekly re-scans catch new products and images breaking your baseline. Every scan lands in a dated evidence pack you can hand to a client or a marketplace. <a href="/evidence/sample">See a sample evidence pack</a>.</p></article>
 </div></div></section>
 
 <section id="evidence"><div class="wrap">
 <h2>What an evidence pack contains</h2>
-<p class="sub">Dated, reproducible, and explicit about what was not assessed. Enforcement in the EU has already produced fines for missing statements and court orders with daily penalties — a dated trail is the difference between scrambling and answering.</p>
-<table>
-<thead><tr><th>Section</th><th>Contents</th></tr></thead>
+<p class="sub">Dated, reproducible, and explicit about what was not assessed. When a client, marketplace or authority asks what your store showed and when, a dated trail is the difference between scrambling and answering.</p>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Section</th><th scope="col">Contents</th></tr></thead>
 <tbody>
 <tr><td>Findings</td><td>Per-check detected / not detected results with sampled counts (images, headings, form fields) and the pages covered.</td></tr>
-<tr><td>Fixes</td><td>What changed between scans, with dates — alt text approved, labels added, statement updated.</td></tr>
-<tr><td>Statement version</td><td>The exact statement text in force on each date, generated from findings.</td></tr>
+<tr><td>Coverage</td><td>Which checks could actually be sampled on each scan, and any score cap that applied because a check was unsampled.</td></tr>
 <tr><td>Scan history</td><td>Every scan timestamp and score, so progress (or drift) is visible at a glance.</td></tr>
 <tr><td>Manual review</td><td>Items automation cannot judge — keyboard flow, focus order, contrast in context — listed openly, never silently passed.</td></tr>
-</tbody></table>
+</tbody></table></div>
+<p class="hint" style="margin-top:14px"><a href="/evidence/sample">View a sample evidence pack</a> generated from a real scan of a public site.</p>
 </div></section>
 
 <section id="pricing"><div class="wrap">
 <h2>Pricing</h2>
-<p class="sub">The plugin and grader are free. Paid plans are the external monitoring and evidence service. Annual billing is two months free. Cancel anytime; your evidence packs remain yours.</p>
+<p class="sub">The plugin and grader are free. Paid plans are the external monitoring and evidence service, sold through Polar as merchant of record (Polar handles payment, invoicing and sales tax/VAT). Annual billing is two months free. See our <a href="/terms">terms</a> and <a href="/refunds">14-day refund policy</a>.</p>
 <div class="toggle" role="group" aria-label="Billing period">
 <button type="button" id="bill-monthly" aria-pressed="true">Monthly</button>
 <button type="button" id="bill-annual" aria-pressed="false">Annual · 2 months free</button>
@@ -791,36 +1198,30 @@ footer .brand{font-size:16px;margin-bottom:10px}
 <h3>Store</h3>
 <div class="price">$<span data-price data-monthly="29" data-annual="290">29</span><small data-per data-monthly="/month" data-annual="/year">/month</small></div>
 <p class="hint">One WooCommerce store.</p>
-<ul><li>Weekly re-scan of catalog, checkout basics and statement</li><li>Drift alerts when new products or images break the baseline</li><li>Dated evidence pack (findings, fixes, statement versions, history)</li><li>Manual-review checklist kept current</li></ul>
-<a class="buy" data-checkout data-monthly="${POLAR_LINKS.storeMonthly}" data-annual="${POLAR_LINKS.storeAnnual}" href="#pricing">Start Store plan</a>
+<ul><li>Weekly re-scan of your storefront baseline and statement</li><li>Drift alerts when the score drops or a check regresses</li><li>Dated evidence pack (findings, coverage, scan history)</li><li>Manual-review checklist kept current</li></ul>
+<a class="buy" href="mailto:${CONTACT}?subject=AccessProof%20Store%20founding%20pilot">Join the founding pilot</a><p class="hint">Paid plans open once monitoring + evidence delivery passes our own QA gate. Pilot stores get founding pricing locked.</p>
 </article>
 <article class="plan featured">
 <h3>Agency</h3>
 <div class="price">$<span data-price data-monthly="79" data-annual="790">79</span><small data-per data-monthly="/month" data-annual="/year">/month</small></div>
 <p class="hint">Five stores, built for client work.</p>
-<ul><li>Everything in Store, for 5 stores</li><li>White-label evidence reports under your brand</li><li>Portfolio view across all client stores</li><li>Bulk prospect scans for pitches</li></ul>
-<a class="buy" data-checkout data-monthly="${POLAR_LINKS.agencyMonthly}" data-annual="${POLAR_LINKS.agencyAnnual}" href="#pricing">Start Agency plan</a>
+<ul><li>Everything in Store, for 5 stores</li><li>Dated evidence pack per client store</li><li>Drift alerts across all registered stores</li><li>On-demand re-scan per store</li></ul>
+<a class="buy" href="mailto:${CONTACT}?subject=AccessProof%20Agency%20founding%20pilot">Join the founding pilot</a><p class="hint">Paid plans open once monitoring + evidence delivery passes our own QA gate. Pilot agencies get founding pricing locked.</p>
 </article>
 </div>
-<p class="hint" style="margin-top:16px">Affiliates earn 30% recurring. Write to <a href="mailto:${CONTACT}">${CONTACT}</a>.</p>
 </div></section>
 
 <section id="faq"><div class="wrap">
 <h2>Questions, answered plainly</h2>
-<p class="sub"></p>
-<details><summary>What does the free grader actually check?</summary><p>One page fetched as static HTML: accessibility-statement link presence, image alt-text coverage, heading order, form label basics, page language, and title/meta basics. Each finding states what was detected or not detected, how much was sampled, and what was not assessed.</p></details>
+<details><summary>What does the free grader actually check?</summary><p>One page fetched as static HTML: accessibility-statement link presence, image alt-text coverage (empty alt counts as missing unless marked decorative; duplicated alt is penalised), heading order, form label basics (a title attribute alone is not a label), page language, and title/meta basics. Each finding states what was detected or not detected, how much was sampled, and what was not assessed. If alt text or form labels could not be sampled, the score is capped and the coverage is shown next to it.</p></details>
 <details><summary>Does AccessProof certify my store?</summary><p>No — and be wary of anyone who says an automated tool can. AccessProof is continuous technical baseline monitoring and dated evidence. It is not legal advice or a legal audit. Keyboard flow, focus order, contrast in context and screen-reader experience need human review; we list those items openly instead of passing them silently.</p></details>
 <details><summary>Is this an overlay widget?</summary><p>No. There is no overlay and no injected script on your storefront. The plugin audits your real catalog and checkout data in wp-admin, and fixes are real content changes you approve.</p></details>
-<details><summary>What does the paid plan add over the free plugin?</summary><p>Time. Weekly re-scans, drift alerts when new products or images break your baseline, and a dated evidence pack: findings, fixes, statement versions, scan history and manual-review items. The free plugin is complete locally; the paid layer is the external monitoring service.</p></details>
-<details><summary>Which stores is this for?</summary><p>WooCommerce stores selling to EU consumers, and agencies looking after them. The European Accessibility Act has applied since 28 June 2025; first reported fines were for missing accessibility statements.</p></details>
+<details><summary>What does the paid plan add over the free plugin?</summary><p>Time. Weekly re-scans, drift alerts when your baseline regresses, and a dated evidence pack: findings, coverage and scan history. The free plugin is complete locally; the paid layer is the external monitoring service.</p></details>
+<details><summary>Which stores is this for?</summary><p>WooCommerce stores selling to EU consumers, and agencies looking after them. The European Accessibility Act has applied to e-commerce services since 28 June 2025, which is why a dated baseline trail matters.</p></details>
 </div></section>
 </main>
 
-<footer><div class="wrap">
-<a class="brand" href="/">${SHIELD_SVG}AccessProof</a>
-<p>Mehraban Hamavandy (trading as OmniLertLab) · London, United Kingdom · <a href="mailto:${CONTACT}">${CONTACT}</a></p>
-<p>Continuous technical baseline monitoring. Not legal advice or a legal audit.</p>
-</div></footer>
+${footerHtml()}
 
 <script nonce="${nonce}">
 (function(){
@@ -828,41 +1229,78 @@ footer .brand{font-size:16px;margin-bottom:10px}
 var form=document.getElementById("scan-form"),input=document.getElementById("scan-url"),
 btn=document.getElementById("scan-btn"),err=document.getElementById("scan-error"),
 box=document.getElementById("scan-result");
-function esc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+function esc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
+var ERRORS={
+  invalid_url:"That does not look like a valid URL. Try your-store.example or the full https:// address.",
+  scheme_not_allowed:"Only http:// and https:// pages can be checked.",
+  credentials_not_allowed:"Remove the username/password from the URL and try again.",
+  port_not_allowed:"Only standard ports (80/443) can be checked.",
+  host_not_allowed:"That host cannot be checked (private, reserved or internal addresses are blocked).",
+  fetch_timeout:"The page took too long to respond. Try again, or check a lighter page such as your homepage.",
+  fetch_failed:"The page could not be fetched. Confirm it is publicly reachable and try again.",
+  not_html:"That URL did not return an HTML page.",
+  too_many_redirects:"That URL redirected too many times.",
+  rate_limited:"Rate limit reached for now. Please wait a while and try again.",
+  origin_not_allowed:"This check must be run from the AccessProof page itself."
+};
+function friendly(code){
+  if(ERRORS[code])return ERRORS[code];
+  if(code&&code.indexOf("upstream_status_")===0)return "The site returned HTTP "+code.slice(16)+" to our checker. It may block automated fetches; try another page.";
+  if(code&&code.indexOf("redirect_")===0)return "That URL redirects somewhere we cannot check (private or non-standard target).";
+  return "That check could not run ("+(code||"unknown error")+"). Confirm the URL is a public http(s) page and try again.";
+}
 function showError(msg){err.textContent=msg;err.hidden=false;box.hidden=true;}
 function render(data,scannedUrl){
   err.hidden=true;box.hidden=false;
   document.getElementById("score-num").textContent=data.score;
-  var bar=document.getElementById("score-bar");
+  var bar=document.getElementById("score-bar"),wrap=document.getElementById("score-bar-wrap");
+  wrap.setAttribute("aria-valuenow",String(data.score));
+  wrap.setAttribute("aria-label","Baseline score "+data.score+" out of 100");
   bar.style.width="0";requestAnimationFrame(function(){bar.style.width=data.score+"%";});
-  bar.style.background=data.score>=80?"var(--accent)":(data.score>=55?"var(--warn)":"var(--fail)");
+  bar.style.background=data.score>=80?"var(--btn)":(data.score>=55?"var(--warn)":"var(--fail)");
   var cov=data.coverage||{};
-  document.getElementById("score-meta").textContent="Scanned "+(data.final_url||scannedUrl)+" · "+(cov.images_sampled||0)+" images, "+(cov.headings_sampled||0)+" headings, "+(cov.form_fields_sampled||0)+" form fields sampled"+(data.cached?" · cached result":"");
+  document.getElementById("score-meta").textContent="Scanned "+(data.final_url||scannedUrl)+(data.cached?" · cached result":"");
+  var covText="Coverage: "+(cov.coverage_percent!=null?cov.coverage_percent:"?")+"% of checks sampled — "+
+    (cov.images_sampled||0)+" images, "+(cov.headings_sampled||0)+" headings, "+(cov.form_fields_sampled||0)+" form fields on 1 page.";
+  if(cov.score_capped)covText+=" Score capped at "+cov.score_cap+" because a major check could not be sampled on this page.";
+  document.getElementById("coverage-line").innerHTML=esc(covText);
   document.getElementById("findings").innerHTML=(data.findings||[]).map(function(f){
     return "<li><span class='tag "+esc(f.status)+"'>"+esc(f.status)+"</span><div><b>"+esc(f.label)+"</b><p>"+esc(f.detail)+"</p></div></li>";
   }).join("");
   document.getElementById("limits").innerHTML=(data.limitations||[]).map(function(l){return "<li>"+esc(l)+"</li>";}).join("");
-  var date=new Date().toISOString().slice(0,10);
-  document.getElementById("badge-code").textContent='<img src="'+location.origin+"/badge.svg?score="+data.score+"&date="+date+'" alt="AccessProof baseline '+data.score+'/100, '+date+'">';
-  box.scrollIntoView({behavior:"smooth",block:"nearest"});
+  var badge=document.getElementById("badge-code");
+  if(data.badge_url){
+    badge.textContent='<img src="'+location.origin+data.badge_url+'" alt="AccessProof baseline '+data.score+'/100">';
+  }else{
+    badge.textContent="Signed badge unavailable right now.";
+  }
+  box.scrollIntoView({behavior:"smooth",block:"nearest"});box.focus({preventScroll:true});
+}
+function normalize(v){
+  v=v.trim();
+  if(v&&!/^https?:\\/\\//i.test(v))v="https://"+v;
+  return v;
 }
 function run(url){
   btn.disabled=true;btn.textContent="Checking…";err.hidden=true;
   fetch("/api/scan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:url})})
   .then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d};});})
   .then(function(x){
-    if(!x.ok){showError("That check could not run ("+(x.d.error||"unknown error")+"). Confirm the URL is a public http(s) page and try again.");return;}
+    if(!x.ok){showError(friendly(x.d.error));return;}
     render(x.d,url);
     history.replaceState(null,"","/?url="+encodeURIComponent(url)+"#grader");
   })
   .catch(function(){showError("Network error while running the check. Please try again.");})
   .finally(function(){btn.disabled=false;btn.textContent="Run check";});
 }
-form.addEventListener("submit",function(e){e.preventDefault();var v=input.value.trim();if(v)run(v);});
+form.addEventListener("submit",function(e){e.preventDefault();var v=normalize(input.value);if(v){input.value=v;run(v);}});
 document.getElementById("copy-report").addEventListener("click",function(){
-  var link=location.origin+"/?url="+encodeURIComponent(input.value.trim())+"#grader";
-  if(navigator.clipboard)navigator.clipboard.writeText(link);
-  this.textContent="Copied";var b=this;setTimeout(function(){b.textContent="Copy report link";},1600);
+  var link=location.origin+"/?url="+encodeURIComponent(normalize(input.value))+"#grader";
+  var b=this;
+  function done(ok){b.textContent=ok?"Copied":"Copy failed — copy the address bar link";setTimeout(function(){b.textContent="Copy report link";},2200);}
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(link).then(function(){done(true);},function(){done(false);});
+  }else{done(false);}
 });
 var monthly=document.getElementById("bill-monthly"),annual=document.getElementById("bill-annual");
 function setBilling(mode){
@@ -870,18 +1308,417 @@ function setBilling(mode){
   annual.setAttribute("aria-pressed",mode==="annual"?"true":"false");
   document.querySelectorAll("[data-price]").forEach(function(el){el.textContent=el.getAttribute("data-"+mode);});
   document.querySelectorAll("[data-per]").forEach(function(el){el.textContent=el.getAttribute("data-"+mode);});
-  document.querySelectorAll("[data-checkout]").forEach(function(el){
-    var href=el.getAttribute("data-"+mode);
-    el.setAttribute("href",href.indexOf("TODO_POLAR")===0?"#pricing":href);
-  });
 }
 monthly.addEventListener("click",function(){setBilling("monthly");});
 annual.addEventListener("click",function(){setBilling("annual");});
 setBilling("monthly");
+// A shared ?url= link only prefills the form. It never auto-runs a scan:
+// the visitor presses "Run check" themselves.
 var preset=new URLSearchParams(location.search).get("url");
-if(preset){input.value=preset;run(preset);}
+if(preset){input.value=preset;}
 })();
 </script>
+</body>
+</html>`;
+}
+
+function legalPage(origin, nonce, title, bodyHtml) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(title)} — AccessProof for WooCommerce</title>
+<meta name="description" content="${escapeHtml(title)} for AccessProof for WooCommerce. Continuous technical baseline monitoring. Not legal advice or a legal audit.">
+<link rel="canonical" href="${origin}${escapeHtml(title === "Terms of service" ? "/terms" : title === "Privacy policy" ? "/privacy" : "/refunds")}">
+<style nonce="${nonce}">${pageCss()}</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="wrap nav">
+<a class="brand" href="/">${SHIELD_SVG}AccessProof <small>for WooCommerce</small></a>
+<nav aria-label="Primary"><a href="/#grader" class="cta-link">Free grader</a></nav>
+</div></header>
+<main id="main"><div class="wrap legal" style="padding:48px 20px">
+<h1>${escapeHtml(title)}</h1>
+${bodyHtml}
+</div></main>
+${footerHtml()}
+</body>
+</html>`;
+}
+
+const LEGAL_UPDATED = "Last updated: 12 December 2026.";
+
+function termsHtml() {
+  return `<p>${LEGAL_UPDATED}</p>
+<p>AccessProof for WooCommerce ("AccessProof", "the service") is operated by <strong>${ENTITY}</strong>. Contact: <a href="mailto:${CONTACT}">${CONTACT}</a>.</p>
+<h2>What the service is</h2>
+<p>AccessProof provides a free WooCommerce plugin, a free one-page web grader, and paid monitoring: weekly re-scans of a registered storefront page, drift alerts, and a dated evidence pack (findings, coverage, scan history). Findings describe what was <strong>detected or not detected</strong> in scanned pages, with coverage and limitations stated on every report.</p>
+<h2>Claim limits</h2>
+<p><strong>Continuous technical baseline monitoring. Not legal advice or a legal audit.</strong> AccessProof does not certify any store, does not determine whether any law has been met or breached, and cannot assess keyboard flow, focus order, contrast in context, or screen-reader experience. You remain responsible for your own legal obligations and for human review of manual-check items.</p>
+<h2>Plans, payment and merchant of record</h2>
+<p>Paid plans (Store: 1 store; Agency: 5 stores) are sold through <strong>Polar</strong> as merchant of record. Polar processes payment, issues invoices/receipts, and handles sales tax/VAT where applicable. Prices are in USD. Your subscription renews automatically until cancelled; cancellation stops future renewals and monitoring, and your dated evidence page remains readable. Refunds are covered by our <a href="/refunds">refund policy</a>.</p>
+<h2>License keys and registered stores</h2>
+<p>A license key may be activated only for the number of stores in your plan. Keys are bound to the store URL registered with them. Do not share keys outside your organisation or agency client work covered by your plan. We may suspend keys used to evade store limits or abuse the service.</p>
+<h2>Acceptable use</h2>
+<p>Only scan or register sites you own or are authorised to assess. Do not use the grader or API to probe third-party systems, evade rate limits, or submit unlawful content. We may rate-limit or block abusive traffic.</p>
+<h2>Availability</h2>
+<p>The service is provided on a best-effort basis. Scans depend on your site being publicly reachable; bot protection, downtime, or JavaScript-only rendering can limit or prevent a scan, and reports state when coverage is partial. We may change or discontinue features with reasonable notice to paying customers.</p>
+<h2>Liability</h2>
+<p>To the extent permitted by law, our total liability arising from the service is limited to the fees you paid for it in the 12 months before the claim. Nothing in these terms limits liability that cannot be limited by law, or affects your statutory rights as a consumer.</p>
+<h2>Governing law</h2>
+<p>These terms are governed by the law of England and Wales.</p>`;
+}
+
+function privacyHtml() {
+  return `<p>${LEGAL_UPDATED}</p>
+<p>Data controller: <strong>${ENTITY}</strong>. Contact: <a href="mailto:${CONTACT}">${CONTACT}</a>.</p>
+<h2>What we collect and why</h2>
+<ul>
+<li><strong>Free grader:</strong> the URL you submit and the scan result, cached briefly (up to 15 minutes) to avoid re-fetching. Your IP address is hashed for rate limiting; the raw IP is not stored in our database.</li>
+<li><strong>Paid monitoring:</strong> your license key (stored only as a one-way hash), registered store URL, scan results and timestamps, and a hashed evidence-page token. This is what makes weekly re-scans, drift alerts and dated evidence packs work.</li>
+<li><strong>Email:</strong> if you write to us or join the founding pilot, we keep your message to reply and to operate the pilot.</li>
+</ul>
+<p>The free plugin runs its catalog audit locally in your wp-admin. It contacts this service only when you save or validate a license key, sending the key and your site's home URL. No catalog, customer, order or personal data is sent by the plugin.</p>
+<h2>Processors</h2>
+<p>We use <strong>Cloudflare</strong> (hosting, database, cache), <strong>Polar</strong> (merchant of record: payment, invoicing, tax — Polar's own privacy policy applies to checkout data), and <strong>Telegram</strong> (internal sale/drift alerts to us; no customer personal data beyond store URL and score is included). We do not sell personal data and we set no tracking or advertising cookies on this site.</p>
+<h2>Retention</h2>
+<p>Grader cache entries expire within minutes. Monitoring records (store URL, scan history) are kept while your subscription or pilot is active and for a reasonable period afterwards so your evidence page remains readable; ask us to delete them at any time. Webhook event ids are kept to prevent duplicate processing.</p>
+<h2>Your rights</h2>
+<p>You may request access, correction, export or deletion of your data, and object to or restrict processing, by writing to <a href="mailto:${CONTACT}">${CONTACT}</a>. You also have the right to complain to the UK Information Commissioner's Office (ICO) or your local data-protection authority.</p>
+<h2>Security</h2>
+<p>License keys and evidence tokens are stored hashed, badges are cryptographically signed, and evidence pages are reachable only via an unguessable token link. Treat your evidence link and license key as secrets.</p>`;
+}
+
+function refundsHtml() {
+  return `<p>${LEGAL_UPDATED}</p>
+<p>AccessProof paid plans are sold through <strong>Polar</strong> as merchant of record, operated by <strong>${ENTITY}</strong>.</p>
+<h2>14-day refund</h2>
+<p>If you are not satisfied, you may request a <strong>full refund within 14 days of purchase</strong> — no reason required. Write to <a href="mailto:${CONTACT}">${CONTACT}</a> from the email used at checkout, or use Polar's customer portal. Refunds are issued by Polar to the original payment method; timing depends on your bank.</p>
+<h2>Renewals and cancellation</h2>
+<p>Subscriptions renew automatically until cancelled. You can cancel at any time via Polar's customer portal or by emailing us; cancellation stops future renewals and monitoring at the end of the paid period, and your dated evidence page remains readable. Renewal charges are refundable within 14 days of the renewal date on the same terms.</p>
+<h2>Statutory rights</h2>
+<p>This policy is in addition to, and does not limit, any statutory consumer rights you have, including distance-selling withdrawal rights where they apply.</p>`;
+}
+
+/* ---------------- license validation + site binding ----------------
+ * A key is valid only when ALL of these hold: Polar says the key is
+ * granted/active (empty/unknown status is invalid), it is not expired,
+ * its benefit maps to a known tier (unknown benefit is invalid), a
+ * site_url is supplied, and that site is activated within the tier cap
+ * (Store 1, Agency 5) in D1. Without D1 the answer is
+ * valid:false / storage_not_configured — never a guessed valid:true.
+ * Keys are stored only as SHA-256 hashes.
+ */
+
+function normalizeSiteUrl(raw) {
+  const check = validateUrlForFetch(typeof raw === "string" ? raw : "");
+  if (!check.ok) return null;
+  const u = check.url;
+  const path = u.pathname.replace(/\/+$/, "");
+  return {
+    siteUrl: u.origin + (path || "/"),
+    siteKey: (u.hostname.toLowerCase() + path).slice(0, 300),
+    host: u.hostname.toLowerCase(),
+  };
+}
+
+async function activateSite(env, licenseHash, tier, site) {
+  const db = env.DB;
+  const now = new Date().toISOString();
+  await db.prepare(
+    "INSERT INTO licenses (license_hash, tier, created_at, updated_at) VALUES (?, ?, ?, ?) " +
+    "ON CONFLICT(license_hash) DO UPDATE SET tier = excluded.tier, updated_at = excluded.updated_at"
+  ).bind(licenseHash, tier, now, now).run();
+  const existing = await db.prepare(
+    "SELECT id, site_url, site_host FROM sites WHERE license_hash = ? AND site_host = ?"
+  ).bind(licenseHash, site.siteKey).first();
+  if (existing) return { ok: true, siteId: existing.id, existing: true };
+  const countRow = await db.prepare(
+    "SELECT COUNT(*) AS n FROM sites WHERE license_hash = ? AND active = 1"
+  ).bind(licenseHash).first();
+  const count = countRow ? Number(countRow.n) || 0 : 0;
+  if (count >= (TIER_SITE_CAPS[tier] || 0)) {
+    return { ok: false, reason: "activation_limit_reached" };
+  }
+  // Placeholder token hash: the usable evidence token is issued (rotated)
+  // by /api/site/register, so validation alone never leaks a live link.
+  const placeholderHash = await sha256Hex(randomToken());
+  const inserted = await db.prepare(
+    "INSERT INTO sites (license_hash, site_url, site_host, evidence_token_hash, created_at, active) VALUES (?, ?, ?, ?, ?, 1)"
+  ).bind(licenseHash, site.siteUrl, site.siteKey, placeholderHash, now).run();
+  const siteId = inserted && inserted.meta ? inserted.meta.last_row_id : null;
+  return { ok: true, siteId, existing: false };
+}
+
+async function validateLicense(env, key, siteUrlRaw) {
+  const fail = (reason, extra = {}) => ({ valid: false, reason, tier: null, ...extra });
+  if (!env.POLAR_ACCESS_TOKEN || !env.POLAR_ORGANIZATION_ID) return fail("not_configured");
+  let tiers = {};
+  try { tiers = JSON.parse(env.POLAR_BENEFIT_TIERS || "{}"); } catch { tiers = {}; }
+  if (!tiers || typeof tiers !== "object" || Object.keys(tiers).length === 0) {
+    return fail("benefit_mapping_not_configured");
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  let res;
+  try {
+    res = await fetch("https://api.polar.sh/v1/license-keys/validate", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + env.POLAR_ACCESS_TOKEN,
+      },
+      body: JSON.stringify({ key, organization_id: env.POLAR_ORGANIZATION_ID }),
+    });
+  } catch {
+    clearTimeout(timer);
+    return fail("upstream_unreachable", { httpStatus: 502 });
+  }
+  clearTimeout(timer);
+  if (res.status === 404 || res.status === 422) return fail("not_found");
+  if (!res.ok) return fail("upstream_error", { httpStatus: 502 });
+  let data;
+  try { data = await res.json(); } catch { return fail("upstream_error", { httpStatus: 502 }); }
+
+  const status = String(data.status || "").toLowerCase();
+  const expiresAt = data.expires_at || null;
+  const expired = expiresAt ? Date.parse(expiresAt) < Date.now() : false;
+  if (expired) return fail("expired", { status: status || null, expires_at: expiresAt });
+  if (data.valid === false || (status !== "granted" && status !== "active")) {
+    return fail(status === "" ? "unknown_status" : "not_active",
+      { status: status || null, expires_at: expiresAt });
+  }
+  const benefitId = data.benefit_id || (data.benefit && data.benefit.id) || null;
+  const tier = benefitId ? tiers[benefitId] : null;
+  if (tier !== "store" && tier !== "agency") {
+    return fail("unknown_benefit", { status, expires_at: expiresAt });
+  }
+  const site = normalizeSiteUrl(siteUrlRaw);
+  if (!site) return fail(siteUrlRaw ? "invalid_site_url" : "site_url_required",
+    { tier, status, expires_at: expiresAt });
+  if (!env.DB) return fail("storage_not_configured", { tier, status, expires_at: expiresAt });
+  const licenseHash = await sha256Hex(key);
+  let activation;
+  try {
+    activation = await activateSite(env, licenseHash, tier, site);
+  } catch {
+    return fail("storage_error", { tier, status, expires_at: expiresAt, httpStatus: 503 });
+  }
+  if (!activation.ok) {
+    return fail(activation.reason, { tier, status, expires_at: expiresAt });
+  }
+  return {
+    valid: true, tier, plan: tier, status, expires_at: expiresAt,
+    site_url: site.siteUrl, site_id: activation.siteId,
+    site_newly_activated: !activation.existing,
+    sites_allowed: TIER_SITE_CAPS[tier],
+  };
+}
+
+function licenseKeyFrom(value) {
+  const raw = value && typeof value.key === "string" ? value.key
+    : value && typeof value.license_key === "string" ? value.license_key : "";
+  return raw.trim();
+}
+
+/* ---------------- paid fulfillment MVP ----------------
+ * POST /api/site/register  {license_key, site_url} -> evidence_url
+ * POST /api/site/scan-now  {license_key, site_url} -> scan + stored row
+ * GET  /evidence/:token    dated evidence report (findings history)
+ * GET  /evidence/sample    labelled sample from a real public scan
+ * POST /api/internal/rescan-all  bearer INTERNAL_RESCAN_SECRET; the VM
+ *   weekly loop calls this (customer keys are hashed, so the loop cannot
+ *   and must not replay them against scan-now). 0 Cron Triggers.
+ */
+
+async function storeScan(env, siteId, siteUrl, result, finalUrl) {
+  const scannedAt = new Date().toISOString();
+  let drift = null;
+  try {
+    const prev = await env.DB.prepare(
+      "SELECT score, findings_json FROM scans WHERE site_id = ? ORDER BY scanned_at DESC LIMIT 1"
+    ).bind(siteId).first();
+    await env.DB.prepare(
+      "INSERT INTO scans (site_id, scanned_at, score, coverage_percent, final_url, findings_json, limitations_json) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    ).bind(siteId, scannedAt, result.score, result.coverage.coverage_percent,
+      finalUrl, JSON.stringify(result.findings), JSON.stringify(result.limitations)).run();
+    await env.DB.prepare("UPDATE sites SET last_scan_at = ? WHERE id = ?")
+      .bind(scannedAt, siteId).run();
+    if (prev) {
+      const regressions = [];
+      try {
+        const prevFindings = JSON.parse(prev.findings_json || "[]");
+        for (const f of result.findings) {
+          const before = prevFindings.find((p) => p.id === f.id);
+          if (before && before.status === "pass" && f.status !== "pass") regressions.push(f.id);
+        }
+      } catch {}
+      drift = {
+        previous_score: prev.score,
+        score_delta: result.score - prev.score,
+        regressions,
+        alert: result.score - prev.score <= -10 || regressions.length > 0,
+      };
+    }
+  } catch {
+    return { scannedAt, drift: null, stored: false };
+  }
+  if (drift && drift.alert) {
+    await telegramAlert(env,
+      "[ACCESSPROOF] ⚠️ DRIFT " + siteUrl + " score " + drift.previous_score +
+      " -> " + result.score +
+      (drift.regressions.length ? " regressions: " + drift.regressions.join(", ") : ""));
+  }
+  return { scannedAt, drift, stored: true };
+}
+
+async function scanSiteAndStore(env, siteId, siteUrl) {
+  const check = validateUrlForFetch(siteUrl);
+  if (!check.ok) return { ok: false, error: check.error, httpStatus: 400 };
+  const fetched = await fetchHtmlGuarded(check.url);
+  if (!fetched.ok) return { ok: false, error: fetched.error, httpStatus: 502 };
+  const result = analyzeHtml(fetched.html, siteUrl, { truncated: fetched.truncated });
+  const stored = await storeScan(env, siteId, siteUrl, result, fetched.finalUrl);
+  return { ok: true, result, finalUrl: fetched.finalUrl, ...stored };
+}
+
+// Sample evidence pack, generated from a real scan of a public site with
+// this analyser and labelled as a sample wherever it appears.
+const SAMPLE_EVIDENCE = {
+  "site_url": "https://woocommerce.com/",
+  "scans": [
+    {
+      "scanned_at": "2026-12-12T13:01:21.714Z",
+      "score": 84,
+      "coverage_percent": 75,
+      "final_url": "https://woocommerce.com/",
+      "findings": [
+        {
+          "id": "statement",
+          "label": "Accessibility statement link",
+          "status": "pass",
+          "detail": "A statement link was detected on this page (https://woocommerce.com/accessibility/). Its content was not assessed.",
+          "weight": 20,
+          "earned": 20
+        },
+        {
+          "id": "alt",
+          "label": "Image alt text",
+          "status": "fail",
+          "detail": "64 images sampled: 48 with descriptive alt, 9 of those duplicate another image's alt (7 duplicated text(s)), 0 empty and marked decorative, 16 empty without a decorative marker (counted as missing), 0 filename/generic alt, 0 with no alt attribute.",
+          "weight": 30,
+          "earned": 18.3
+        },
+        {
+          "id": "headings",
+          "label": "Heading structure",
+          "status": "pass",
+          "detail": "18 headings detected, 1 × H1, 0 skipped level(s), 0 empty heading(s).",
+          "weight": 10,
+          "earned": 10
+        },
+        {
+          "id": "labels",
+          "label": "Form labels",
+          "status": "info",
+          "detail": "No form fields were detected on this page, so labelling could not be sampled. Checkout fields usually live on a separate page.",
+          "weight": 0,
+          "earned": 0
+        },
+        {
+          "id": "lang",
+          "label": "Page language",
+          "status": "pass",
+          "detail": "html lang=\"en-US\" was detected.",
+          "weight": 5,
+          "earned": 5
+        },
+        {
+          "id": "meta",
+          "label": "Title & meta basics",
+          "status": "pass",
+          "detail": "Title detected (\"WooCommerce\"). Meta description detected. Viewport meta detected.",
+          "weight": 10,
+          "earned": 10
+        }
+      ],
+      "limitations": [
+        "One page was fetched as static HTML. JavaScript-rendered content, other pages (including checkout), keyboard flow, focus order, colour contrast and screen-reader behaviour were not assessed.",
+        "Findings describe what was detected or not detected in the scanned page. They are a technical baseline signal, not a legal determination.",
+        "Empty alt attributes count as missing unless marked decorative with role=\"presentation\" or aria-hidden; whether decorative marking is correct needs human review.",
+        "No form fields were sampled on this page, so checkout labelling was not assessed and the score is capped at 90.",
+        "The page HTML exceeded 256 KB; only the first part was analysed, so later content was not assessed."
+      ]
+    }
+  ]
+};
+
+function evidencePage(origin, nonce, { title, siteUrl, tier, registeredAt, scans, sample }) {
+  const latest = scans[0] || null;
+  const findingsRows = latest ? latest.findings.map((f) =>
+    `<tr><td><span class="tag ${escapeHtml(f.status)}">${escapeHtml(f.status)}</span></td>` +
+    `<td>${escapeHtml(f.label)}</td><td>${escapeHtml(f.detail)}</td></tr>`).join("") : "";
+  const historyRows = scans.map((s) =>
+    `<tr><td>${escapeHtml(s.scanned_at)}</td><td>${escapeHtml(String(s.score))}/100</td>` +
+    `<td>${escapeHtml(String(s.coverage_percent))}%</td><td>${escapeHtml(s.final_url || "")}</td></tr>`).join("");
+  const limitations = latest && latest.limitations && latest.limitations.length
+    ? latest.limitations : [
+      "One page was fetched as static HTML. JavaScript-rendered content, other pages (including checkout), keyboard flow, focus order, colour contrast and screen-reader behaviour were not assessed.",
+      "Findings describe what was detected or not detected in the scanned page. They are a technical baseline signal, not a legal determination.",
+    ];
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>${escapeHtml(title)} — AccessProof evidence pack</title>
+<style nonce="${nonce}">${pageCss()}</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to evidence</a>
+<header><div class="wrap nav">
+<a class="brand" href="/">${SHIELD_SVG}AccessProof <small>evidence pack</small></a>
+<nav aria-label="Primary"><a href="/#grader" class="cta-link">Free grader</a></nav>
+</div></header>
+<main id="main"><div class="wrap" style="padding:48px 20px">
+${sample ? `<p class="eyebrow">Sample evidence pack — real scan, public site</p>` : ""}
+<h1 style="max-width:none">Dated evidence pack</h1>
+<p class="lede">${escapeHtml(siteUrl)}${tier ? " · " + escapeHtml(tier) + " plan" : ""}${registeredAt ? " · registered " + escapeHtml(registeredAt) : ""}</p>
+${latest ? `
+<div class="grader">
+<div class="score-row">
+<div class="score">${escapeHtml(String(latest.score))}<small>/100</small></div>
+<div class="bar" role="progressbar" aria-label="Latest baseline score" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${escapeHtml(String(latest.score))}"><i style="width:${escapeHtml(String(latest.score))}%"></i></div>
+<div class="hint">Latest scan ${escapeHtml(latest.scanned_at)}</div>
+</div>
+<p class="coverage">Coverage: ${escapeHtml(String(latest.coverage_percent))}% of checks sampled on the latest scan. <span>Scores are capped when alt text or form labels could not be sampled.</span></p>
+</div>
+<section style="padding:36px 0 0">
+<h2>Latest findings</h2>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Status</th><th scope="col">Check</th><th scope="col">Detail</th></tr></thead>
+<tbody>${findingsRows}</tbody></table></div>
+</section>` : `<p class="sub">No scans have been recorded yet. The first weekly re-scan, or an on-demand scan from the plugin, will appear here with its date, score and coverage.</p>`}
+<section style="padding:36px 0 0">
+<h2>Scan history</h2>
+${scans.length ? `<div class="table-wrap"><table>
+<thead><tr><th scope="col">Scanned at (UTC)</th><th scope="col">Score</th><th scope="col">Coverage</th><th scope="col">Final URL</th></tr></thead>
+<tbody>${historyRows}</tbody></table></div>` : `<p class="sub">No scans recorded yet.</p>`}
+</section>
+<section style="padding:36px 0 0">
+<h2>Coverage, limitations &amp; manual review</h2>
+<ul class="limits">${limitations.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}
+<li>Manual-review items automation cannot judge: keyboard flow, focus order and visibility, colour contrast in context, screen-reader experience, and whether decorative image marking is correct.</li>
+</ul>
+<p class="hint">Generated by AccessProof for WooCommerce · ${ENTITY} · <a href="mailto:${CONTACT}">${CONTACT}</a></p>
+<p class="hint">Continuous technical baseline monitoring. Not legal advice or a legal audit.</p>
+</section>
+</div></main>
+${footerHtml()}
 </body>
 </html>`;
 }
@@ -924,6 +1761,22 @@ function text(body, contentType, status = 200, cache = "public, max-age=3600") {
     headers: { "Content-Type": contentType, "Cache-Control": cache, ...securityHeaders() },
   });
 }
+function htmlPage(body, nonce, status = 200, extra = {}) {
+  // Nonce-bearing pages are never shared-cached: a cached page would
+  // reuse a known CSP nonce.
+  return new Response(body, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...securityHeaders(nonce),
+      ...extra,
+    },
+  });
+}
+function newNonce() {
+  return bytesToB64(crypto.getRandomValues(new Uint8Array(16)));
+}
 
 async function readJsonBody(request, maxBytes = 8192) {
   const raw = await request.text();
@@ -932,7 +1785,27 @@ async function readJsonBody(request, maxBytes = 8192) {
   catch { return { error: "invalid_json" }; }
 }
 
-async function handleScan(request, env, ctx) {
+function requireJsonContentType(request) {
+  const ct = (request.headers.get("content-type") || "").toLowerCase();
+  return ct.startsWith("application/json");
+}
+
+// The public grader is a same-origin browser feature. Cross-site posts
+// (which would spend visitors' rate budget and aim the scanner) are
+// rejected: Origin must be same-origin, or Referer if Origin is absent.
+function requireSameOrigin(request, url) {
+  const origin = request.headers.get("origin");
+  if (origin) return origin === url.origin;
+  const referer = request.headers.get("referer");
+  if (referer) {
+    try { return new URL(referer).origin === url.origin; } catch { return false; }
+  }
+  return false;
+}
+
+async function handleScan(request, env, ctx, url) {
+  if (!requireJsonContentType(request)) return json({ error: "content_type_not_allowed" }, 415);
+  if (!requireSameOrigin(request, url)) return json({ error: "origin_not_allowed" }, 403);
   const rl = await rateLimit(request, "scan", SCAN_RATE_LIMIT);
   if (!rl.allowed) return json({ error: "rate_limited", retry_after_seconds: 3600 }, 429, { "Retry-After": "3600" });
   const { value, error } = await readJsonBody(request);
@@ -940,20 +1813,34 @@ async function handleScan(request, env, ctx) {
   const check = validateUrlForFetch(value && value.url);
   if (!check.ok) return json({ error: check.error }, 400);
 
-  const cacheKey = check.url.toString();
+  const secretFp = env.BADGE_SECRET ? (await sha256Hex(env.BADGE_SECRET)).slice(0, 8) : "nosecret";
+  const cacheKey = check.url.toString() + "|" + secretFp;
   const cached = await scanCacheGet(cacheKey);
-  if (cached) return json({ ...cached, cached: true });
+  if (cached) {
+    if (cached.error) return json({ error: cached.error, cached: true }, 502);
+    return json({ ...cached, cached: true });
+  }
+
+  const hostRl = await rateLimit(request, "scan-host", SCAN_HOST_RATE_LIMIT,
+    { identity: check.url.hostname.toLowerCase() });
+  if (!hostRl.allowed) return json({ error: "rate_limited", retry_after_seconds: 3600 }, 429, { "Retry-After": "3600" });
 
   const fetched = await fetchHtmlGuarded(check.url);
-  if (!fetched.ok) return json({ error: fetched.error }, 502);
+  if (!fetched.ok) {
+    // Cache failures briefly so repeat posts cannot hammer a dead or
+    // hostile target through us.
+    const putFail = scanCachePut(cacheKey, { error: fetched.error }, SCAN_FAILURE_CACHE_TTL_S);
+    if (ctx && ctx.waitUntil) ctx.waitUntil(putFail); else await putFail;
+    return json({ error: fetched.error }, 502);
+  }
 
-  const result = analyzeHtml(fetched.html, cacheKey);
+  const result = analyzeHtml(fetched.html, check.url.toString(), { truncated: fetched.truncated });
   const payload = {
     ...result,
     final_url: fetched.finalUrl,
     scanned_at: new Date().toISOString(),
     cached: false,
-    badge_url: "/badge.svg?score=" + result.score + "&date=" + new Date().toISOString().slice(0, 10),
+    badge_url: await signedBadgeUrl(env, result, fetched.finalUrl),
   };
   const put = scanCachePut(cacheKey, payload);
   if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put;
@@ -961,57 +1848,179 @@ async function handleScan(request, env, ctx) {
 }
 
 async function handleLicenseValidate(request, env) {
+  if (!requireJsonContentType(request)) return json({ valid: false, reason: "content_type_not_allowed" }, 415);
   const rl = await rateLimit(request, "license", LICENSE_RATE_LIMIT);
   if (!rl.allowed) return json({ valid: false, reason: "rate_limited" }, 429, { "Retry-After": "3600" });
   const { value, error } = await readJsonBody(request);
   if (error) return json({ valid: false, reason: error }, 400);
-  const rawKey = value && typeof value.key === "string" ? value.key : (value && typeof value.license_key === "string" ? value.license_key : "");
-  const key = rawKey.trim();
+  const key = licenseKeyFrom(value);
   if (!key || key.length > 512) return json({ valid: false, reason: "missing_key" }, 400);
-  if (!env.POLAR_ACCESS_TOKEN) return json({ valid: false, reason: "not_configured" });
+  const keyRl = await rateLimit(request, "license-key", LICENSE_RATE_LIMIT,
+    { identity: await sha256Hex(key) });
+  if (!keyRl.allowed) return json({ valid: false, reason: "rate_limited" }, 429, { "Retry-After": "3600" });
+  const result = await validateLicense(env, key, value && value.site_url);
+  const { httpStatus, site_id, ...body } = result;
+  return json(body, httpStatus || 200);
+}
 
-  // Benefit id -> tier mapping, e.g. POLAR_BENEFIT_TIERS={"<benefit_id>":"store"}
-  let tiers = {};
-  try { tiers = JSON.parse(env.POLAR_BENEFIT_TIERS || "{}"); } catch { tiers = {}; }
-
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
-  let res;
-  try {
-    const body = { key };
-    if (env.POLAR_ORGANIZATION_ID) body.organization_id = env.POLAR_ORGANIZATION_ID;
-    res = await fetch("https://api.polar.sh/v1/license-keys/validate", {
-      method: "POST",
-      signal: ctrl.signal,
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer " + env.POLAR_ACCESS_TOKEN,
-      },
-      body: JSON.stringify(body),
-    });
-  } catch {
-    clearTimeout(timer);
-    return json({ valid: false, reason: "upstream_unreachable" }, 502);
+async function handleSiteRegister(request, env, url) {
+  if (!requireJsonContentType(request)) return json({ error: "content_type_not_allowed" }, 415);
+  const rl = await rateLimit(request, "register", LICENSE_RATE_LIMIT);
+  if (!rl.allowed) return json({ error: "rate_limited" }, 429, { "Retry-After": "3600" });
+  const { value, error } = await readJsonBody(request);
+  if (error) return json({ error }, 400);
+  const key = licenseKeyFrom(value);
+  if (!key || key.length > 512) return json({ error: "missing_key" }, 400);
+  const result = await validateLicense(env, key, value && value.site_url);
+  if (!result.valid) {
+    return json({ error: result.reason, tier: result.tier || null }, result.httpStatus || 403);
   }
-  clearTimeout(timer);
-  if (res.status === 404 || res.status === 422) return json({ valid: false, reason: "not_found" });
-  if (!res.ok) return json({ valid: false, reason: "upstream_error" }, 502);
-  let data;
-  try { data = await res.json(); } catch { return json({ valid: false, reason: "upstream_error" }, 502); }
-
-  const status = String(data.status || "").toLowerCase();
-  const expiresAt = data.expires_at || null;
-  const expired = expiresAt ? Date.parse(expiresAt) < Date.now() : false;
-  const valid = (status === "granted" || status === "active" || status === "") && !expired && data.valid !== false;
-  const benefitId = data.benefit_id || (data.benefit && data.benefit.id) || null;
+  // Issue (rotate) the evidence token. Re-registering invalidates the
+  // previous evidence link; the new link is returned once, here.
+  const token = randomToken();
+  try {
+    await env.DB.prepare("UPDATE sites SET evidence_token_hash = ?, site_url = ? WHERE id = ?")
+      .bind(await sha256Hex(token), result.site_url, result.site_id).run();
+  } catch {
+    return json({ error: "storage_error" }, 503);
+  }
   return json({
-    valid,
-    tier: valid ? (tiers[benefitId] || "unknown") : null,
-    plan: valid ? (tiers[benefitId] || "unknown") : null,
-    status: status || null,
-    expires_at: expiresAt,
-    ...(valid ? {} : { reason: expired ? "expired" : "not_active" }),
+    ok: true,
+    tier: result.tier,
+    site_url: result.site_url,
+    sites_allowed: result.sites_allowed,
+    evidence_url: url.origin + "/evidence/" + token,
+    scan_now_url: url.origin + "/api/site/scan-now",
+    next_steps: [
+      "Save the evidence_url somewhere safe; re-registering rotates it.",
+      "Weekly re-scans run automatically; POST /api/site/scan-now with your license key and site_url for an on-demand scan.",
+      "Keep the license key in the plugin settings so validation stays bound to this store.",
+    ],
   });
+}
+
+async function handleSiteScanNow(request, env) {
+  if (!requireJsonContentType(request)) return json({ error: "content_type_not_allowed" }, 415);
+  const rl = await rateLimit(request, "scan-now", LICENSE_RATE_LIMIT);
+  if (!rl.allowed) return json({ error: "rate_limited" }, 429, { "Retry-After": "3600" });
+  const { value, error } = await readJsonBody(request);
+  if (error) return json({ error }, 400);
+  const key = licenseKeyFrom(value);
+  if (!key || key.length > 512) return json({ error: "missing_key" }, 400);
+  const keyRl = await rateLimit(request, "scan-now-key", 30,
+    { identity: await sha256Hex(key), windowSec: 86400 });
+  if (!keyRl.allowed) return json({ error: "rate_limited", retry_after_seconds: 86400 }, 429, { "Retry-After": "86400" });
+  const result = await validateLicense(env, key, value && value.site_url);
+  if (!result.valid) {
+    return json({ error: result.reason, tier: result.tier || null }, result.httpStatus || 403);
+  }
+  const scanned = await scanSiteAndStore(env, result.site_id, result.site_url);
+  if (!scanned.ok) return json({ error: scanned.error }, scanned.httpStatus || 502);
+  return json({
+    ok: true,
+    tier: result.tier,
+    site_url: result.site_url,
+    final_url: scanned.finalUrl,
+    scanned_at: scanned.scannedAt,
+    stored: scanned.stored,
+    drift: scanned.drift,
+    ...scanned.result,
+    badge_url: await signedBadgeUrl(env, scanned.result, scanned.finalUrl),
+  });
+}
+
+async function handleInternalRescan(request, env) {
+  if (!env.INTERNAL_RESCAN_SECRET) return json({ error: "not_configured" }, 503);
+  const auth = request.headers.get("authorization") || "";
+  const presented = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  if (!presented || !timingSafeEqual(presented, env.INTERNAL_RESCAN_SECRET)) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  if (!env.DB) return json({ error: "storage_not_configured" }, 503);
+  let limit = 20;
+  try {
+    const body = await request.json();
+    if (body && Number.isInteger(body.limit)) limit = Math.max(1, Math.min(50, body.limit));
+  } catch { /* empty body is fine */ }
+  let sites;
+  try {
+    const rows = await env.DB.prepare(
+      "SELECT id, site_url, site_host FROM sites WHERE active = 1 ORDER BY COALESCE(last_scan_at, created_at) ASC LIMIT ?"
+    ).bind(limit).all();
+    sites = rows && rows.results ? rows.results : [];
+  } catch {
+    return json({ error: "storage_error" }, 503);
+  }
+  const results = [];
+  for (const site of sites) {
+    const scanned = await scanSiteAndStore(env, site.id, site.site_url);
+    results.push(scanned.ok
+      ? { site_url: site.site_url, ok: true, score: scanned.result.score, drift: scanned.drift }
+      : { site_url: site.site_url, ok: false, error: scanned.error });
+  }
+  return json({ ok: true, scanned: results.filter((r) => r.ok).length, results });
+}
+
+async function handleEvidence(request, env, url, token) {
+  const nonce = newNonce();
+  if (token === "sample") {
+    if (!SAMPLE_EVIDENCE) return json({ error: "not_found" }, 404);
+    return htmlPage(evidencePage(url.origin, nonce, {
+      title: "Sample evidence pack",
+      siteUrl: SAMPLE_EVIDENCE.site_url + " (sample — public site, not a customer store)",
+      tier: null,
+      registeredAt: null,
+      scans: SAMPLE_EVIDENCE.scans,
+      sample: true,
+    }), nonce, 200, { "Referrer-Policy": "no-referrer" });
+  }
+  if (!env.DB) return json({ error: "storage_not_configured" }, 503);
+  const rl = await rateLimit(request, "evidence", 60);
+  if (!rl.allowed) return json({ error: "rate_limited" }, 429, { "Retry-After": "3600" });
+  if (!/^[A-Za-z0-9_-]{32,128}$/.test(token)) return json({ error: "not_found" }, 404);
+  let site;
+  try {
+    site = await env.DB.prepare(
+      "SELECT s.id, s.site_url, s.site_host, s.created_at, s.last_scan_at, l.tier " +
+      "FROM sites s JOIN licenses l ON l.license_hash = s.license_hash " +
+      "WHERE s.evidence_token_hash = ?"
+    ).bind(await sha256Hex(token)).first();
+  } catch {
+    return json({ error: "storage_error" }, 503);
+  }
+  if (!site) return json({ error: "not_found" }, 404);
+  let scans = [];
+  try {
+    const rows = await env.DB.prepare(
+      "SELECT scanned_at, score, coverage_percent, final_url, findings_json, limitations_json " +
+      "FROM scans WHERE site_id = ? ORDER BY scanned_at DESC LIMIT 52"
+    ).bind(site.id).all();
+    scans = (rows && rows.results ? rows.results : []).map((r) => ({
+      scanned_at: r.scanned_at,
+      score: r.score,
+      coverage_percent: r.coverage_percent,
+      final_url: r.final_url,
+      findings: safeJsonArray(r.findings_json),
+      limitations: safeJsonArray(r.limitations_json),
+    }));
+  } catch {
+    return json({ error: "storage_error" }, 503);
+  }
+  return htmlPage(evidencePage(url.origin, nonce, {
+    title: "Evidence pack",
+    siteUrl: site.site_url,
+    tier: site.tier,
+    registeredAt: site.created_at,
+    scans,
+    sample: false,
+  }), nonce, 200, { "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex, nofollow" });
+}
+
+function safeJsonArray(raw) {
+  try {
+    const v = JSON.parse(raw || "[]");
+    return Array.isArray(v) ? v : [];
+  } catch { return []; }
 }
 
 async function handlePolarWebhook(request, env, ctx) {
@@ -1029,17 +2038,17 @@ async function handlePolarWebhook(request, env, ctx) {
   try { event = JSON.parse(rawBody); } catch { return json({ error: "invalid_json" }, 400); }
   const type = String(event.type || "");
   const data = event.data || {};
-  const eventId = request.headers.get("webhook-id") || event.id || (type + ":" + (data.id || ""));
-  if (markEventSeen(eventId)) return json({ ok: true, duplicate: true });
+  const eventId = request.headers.get("webhook-id") || "";
+  if (await markEventSeen(env, eventId, type)) return json({ ok: true, duplicate: true });
 
   if (type === "order.created" || type === "subscription.created") {
     const amount = typeof data.amount === "number" ? data.amount
       : typeof data.total_amount === "number" ? data.total_amount : null;
     const currency = String(data.currency || "usd").toUpperCase();
     const product = (data.product && data.product.name) || data.product_name || "AccessProof";
-    const amountText = amount !== null ? " " + currency + " " + (amount / 100).toFixed(2) : "";
     const alert = telegramAlert(env,
-      "[ACCESSPROOF] 💸 SALE " + type + " — " + String(product).slice(0, 80) + amountText);
+      "[ACCESSPROOF] 💸 SALE " + type + " — " + String(product).slice(0, 80) +
+      (amount !== null ? " " + currency + " " + (amount / 100).toFixed(2) : ""));
     if (ctx && ctx.waitUntil) ctx.waitUntil(alert); else await alert;
   }
   return json({ ok: true });
@@ -1052,37 +2061,67 @@ export async function handleRequest(request, env = {}, ctx = null) {
   const origin = url.origin;
 
   if (path === "/" && method === "GET") {
-    const nonce = bytesToB64(crypto.getRandomValues(new Uint8Array(16)));
-    return new Response(landingHtml(origin, nonce), {
-      headers: {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "public, max-age=300, s-maxage=3600",
-        ...securityHeaders(nonce),
-      },
-    });
+    const nonce = newNonce();
+    return htmlPage(landingHtml(origin, nonce), nonce);
+  }
+  if (path === "/terms" && method === "GET") {
+    const nonce = newNonce();
+    return htmlPage(legalPage(origin, nonce, "Terms of service", termsHtml()), nonce);
+  }
+  if (path === "/privacy" && method === "GET") {
+    const nonce = newNonce();
+    return htmlPage(legalPage(origin, nonce, "Privacy policy", privacyHtml()), nonce);
+  }
+  if (path === "/refunds" && method === "GET") {
+    const nonce = newNonce();
+    return htmlPage(legalPage(origin, nonce, "Refund policy", refundsHtml()), nonce);
   }
   if (path === "/health" && method === "GET") {
-    return json({
-      ok: true, service: SERVICE, version: VERSION, time: new Date().toISOString(),
-      polar_configured: Boolean(env.POLAR_ACCESS_TOKEN),
-      webhook_configured: Boolean(env.POLAR_WEBHOOK_SECRET),
-      telegram_configured: Boolean(env.TELEGRAM_BOT_TOKEN),
-    });
+    // Deliberately minimal: no configuration state for unauthenticated
+    // callers to probe.
+    return json({ ok: true, version: VERSION });
   }
   if (path === "/api/scan") {
     if (method !== "POST") return json({ error: "method_not_allowed" }, 405, { Allow: "POST" });
-    return handleScan(request, env, ctx);
+    return handleScan(request, env, ctx, url);
   }
   if (path === "/api/license/validate") {
     if (method !== "POST") return json({ valid: false, reason: "method_not_allowed" }, 405, { Allow: "POST" });
     return handleLicenseValidate(request, env);
+  }
+  if (path === "/api/site/register") {
+    if (method !== "POST") return json({ error: "method_not_allowed" }, 405, { Allow: "POST" });
+    return handleSiteRegister(request, env, url);
+  }
+  if (path === "/api/site/scan-now") {
+    if (method !== "POST") return json({ error: "method_not_allowed" }, 405, { Allow: "POST" });
+    return handleSiteScanNow(request, env);
+  }
+  if (path === "/api/internal/rescan-all") {
+    if (method !== "POST") return json({ error: "method_not_allowed" }, 405, { Allow: "POST" });
+    return handleInternalRescan(request, env);
+  }
+  if (path.startsWith("/evidence/") && method === "GET") {
+    const token = decodeURIComponent(path.slice("/evidence/".length));
+    if (!token || token.includes("/")) return json({ error: "not_found" }, 404);
+    return handleEvidence(request, env, url, token);
   }
   if (path === "/webhooks/polar") {
     if (method !== "POST") return json({ error: "method_not_allowed" }, 405, { Allow: "POST" });
     return handlePolarWebhook(request, env, ctx);
   }
   if (path === "/badge.svg" && method === "GET") {
-    return text(badgeSvg(url.searchParams.get("score"), url.searchParams.get("date")),
+    if (!env.BADGE_SECRET) return json({ error: "badge_not_configured" }, 503);
+    const params = validBadgeParams(
+      url.searchParams.get("score"), url.searchParams.get("date"),
+      url.searchParams.get("host"), url.searchParams.get("cov"));
+    if (!params) return json({ error: "invalid_badge_params" }, 400);
+    const expected = await signBadgeParams(env, params);
+    const presented = url.searchParams.get("sig") || "";
+    if (!presented || !timingSafeEqual(presented, expected)) {
+      return json({ error: "invalid_badge_signature" }, 403);
+    }
+    return text(badgeSvg(params.score, params.date, params.host, params.cov),
       "image/svg+xml; charset=utf-8", 200, "public, max-age=86400");
   }
   if (path === "/llms.txt" && method === "GET") {
@@ -1093,30 +2132,33 @@ export async function handleRequest(request, env = {}, ctx = null) {
       "> Continuous technical baseline monitoring. Not legal advice or a legal audit.",
       "",
       "## Key pages",
-      "- [Home and free grader](" + origin + "/): zero-login URL check with detected/not-detected findings, coverage and limitations.",
-      "- [Pricing](" + origin + "/#pricing): Store $29/month ($290/year), Agency $79/month for 5 stores ($790/year). Free plugin and grader.",
+      "- [Home and free grader](" + origin + "/): zero-login URL check with detected/not-detected findings, coverage and limitations. Scores are capped when alt text or form labels could not be sampled.",
+      "- [Pricing](" + origin + "/#pricing): Store $29/month ($290/year), Agency $79/month for 5 stores ($790/year). Free plugin and grader. Paid plans are in founding-pilot stage.",
+      "- [Sample evidence pack](" + origin + "/evidence/sample)",
+      "- [Terms](" + origin + "/terms) · [Privacy](" + origin + "/privacy) · [Refunds](" + origin + "/refunds)",
       "- [FAQ](" + origin + "/#faq)",
       "",
       "## API",
-      "- POST /api/scan {\"url\": \"https://example.com/\"} — deterministic one-page baseline check.",
+      "- POST /api/scan {\"url\": \"https://example.com/\"} — deterministic one-page baseline check (same-origin browser use).",
       "- GET /health — service status.",
       "",
-      "Contact: " + CONTACT + " · Mehraban Hamavandy (trading as OmniLertLab), London, United Kingdom.",
+      "Contact: " + CONTACT + " · " + ENTITY + ".",
       "",
     ].join("\n"), "text/plain; charset=utf-8");
   }
   if (path === "/robots.txt" && method === "GET") {
-    return text("User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /webhooks/\nSitemap: " + origin + "/sitemap.xml\n",
+    return text("User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /webhooks/\nDisallow: /evidence/\nSitemap: " + origin + "/sitemap.xml\n",
       "text/plain; charset=utf-8");
   }
   if (path === "/sitemap.xml" && method === "GET") {
     const today = new Date().toISOString().slice(0, 10);
+    const pages = ["/", "/terms", "/privacy", "/refunds", "/evidence/sample"];
     return text('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
-      "  <url><loc>" + origin + "/</loc><lastmod>" + today + "</lastmod><changefreq>weekly</changefreq><priority>1.0</priority></url>\n</urlset>\n",
-      "application/xml; charset=utf-8");
+      pages.map((p) => "  <url><loc>" + origin + p + "</loc><lastmod>" + today + "</lastmod></url>").join("\n") +
+      "\n</urlset>\n", "application/xml; charset=utf-8");
   }
   if (path === "/favicon.ico" && method === "GET") {
-    return text(badgeSvg(100, new Date().toISOString().slice(0, 10)), "image/svg+xml; charset=utf-8");
+    return text(FAVICON_SVG, "image/svg+xml; charset=utf-8");
   }
   return json({ error: "not_found" }, 404);
 }

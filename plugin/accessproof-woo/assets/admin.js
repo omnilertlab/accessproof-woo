@@ -1,10 +1,12 @@
 (function () {
 	'use strict';
 
+	var i18n = window.accessproofWooI18n || {};
+
 	var selectAll = document.querySelector('.apw-select-all');
 	if (selectAll) {
 		selectAll.addEventListener('change', function () {
-			var boxes = document.querySelectorAll('.apw-drafts-form input[name="selected[]"]');
+			var boxes = document.querySelectorAll('.apw-drafts-form input[name="selected[]"]:not(:disabled)');
 			boxes.forEach(function (box) {
 				box.checked = selectAll.checked;
 			});
@@ -17,10 +19,12 @@
 			var checked = document.querySelectorAll('.apw-drafts-form input[name="selected[]"]:checked');
 			if (checked.length === 0) {
 				event.preventDefault();
-				window.alert('Tick at least one image to approve its draft alt text.');
+				window.alert(i18n.selectOne || 'Tick at least one image to approve its draft alt text or mark it decorative.');
 				return;
 			}
-			if (!window.confirm('Write the draft alt text for ' + checked.length + ' image(s)? Existing alt text on those images will be replaced.')) {
+			var message = (i18n.confirm || 'Write the approved alt text (or decorative marking) for %d image(s)? Existing alt text on those images will be replaced.')
+				.replace('%d', String(checked.length));
+			if (!window.confirm(message)) {
 				event.preventDefault();
 			}
 		});

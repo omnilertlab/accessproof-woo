@@ -10,7 +10,7 @@
  * License URI:       https://www.gnu.org/licenses/gpl-2.0.html
  * Text Domain:       accessproof-woo
  * Domain Path:       /languages
- * Requires at least: 6.0
+ * Requires at least: 6.5
  * Requires PHP:      7.4
  * Requires Plugins:  woocommerce
  * WC requires at least: 7.0
@@ -33,13 +33,17 @@ define( 'ACCESSPROOF_WOO_URL', plugin_dir_url( __FILE__ ) );
 define( 'ACCESSPROOF_WOO_OPTION', 'accessproof_woo_settings' );
 define( 'ACCESSPROOF_WOO_LICENSE_OPTION', 'accessproof_woo_license' );
 define( 'ACCESSPROOF_WOO_VALIDATE_URL', 'https://accessproof.omnilert.tech/api/license/validate' );
+define( 'ACCESSPROOF_WOO_REGISTER_URL', 'https://accessproof.omnilert.tech/api/site/register' );
+define( 'ACCESSPROOF_WOO_AUDIT_TRANSIENT', 'accessproof_woo_audit_cache' );
+define( 'ACCESSPROOF_WOO_STATEMENT_TRANSIENT', 'accessproof_woo_statement_cache' );
 define( 'ACCESSPROOF_WOO_HOME_URL', 'https://accessproof.omnilert.tech' );
 
 /**
  * Main plugin class. All checks run locally against WordPress and
- * WooCommerce APIs. The only outbound request this plugin ever makes is
- * license validation, and only when a merchant enters a key or presses
- * "Validate now" for the optional paid monitoring service.
+ * WooCommerce APIs. The only outbound requests this plugin ever makes
+ * are license validation and (after a valid license) site registration,
+ * and only when an administrator enters a key or presses "Validate now"
+ * for the optional paid founding-pilot monitoring service.
  */
 final class AccessProof_Woo {
 
@@ -49,8 +53,23 @@ final class AccessProof_Woo {
 	/** @var array|null Per-request statement-check cache. */
 	private static $statement_cache = null;
 
+	/** @var array Per-request product-context cache (avoids N+1 lookups). */
+	private static $context_cache = array();
+
 	public static function init() {
+		load_plugin_textdomain( 'accessproof-woo', false, dirname( plugin_basename( ACCESSPROOF_WOO_FILE ) ) . '/languages' );
 		add_action( 'admin_menu', array( __CLASS__, 'register_menus' ) );
+		add_action( 'admin_post_accessproof_refresh_audit', array( __CLASS__, 'handle_refresh_audit' ) );
+		// Invalidate cached audit/statement results when relevant data changes.
+		add_action( 'save_post', array( __CLASS__, 'maybe_invalidate_caches' ), 10, 2 );
+		add_action( 'trashed_post', array( __CLASS__, 'invalidate_caches' ) );
+		add_action( 'untrashed_post', array( __CLASS__, 'invalidate_caches' ) );
+		add_action( 'deleted_post', array( __CLASS__, 'invalidate_caches' ) );
+		add_action( 'added_post_meta', array( __CLASS__, 'maybe_invalidate_on_meta' ), 10, 3 );
+		add_action( 'updated_post_meta', array( __CLASS__, 'maybe_invalidate_on_meta' ), 10, 3 );
+		add_action( 'deleted_post_meta', array( __CLASS__, 'maybe_invalidate_on_meta' ), 10, 3 );
+		add_action( 'wp_update_nav_menu', array( __CLASS__, 'invalidate_caches' ) );
+		add_action( 'update_option', array( __CLASS__, 'maybe_invalidate_on_option' ), 10, 1 );
 		add_action( 'admin_enqueue_scripts', array( __CLASS__, 'enqueue_assets' ) );
 		add_action( 'admin_post_accessproof_approve_alts', array( __CLASS__, 'handle_approve_alts' ) );
 		add_action( 'admin_post_accessproof_save_settings', array( __CLASS__, 'handle_save_settings' ) );
@@ -80,7 +99,36 @@ final class AccessProof_Woo {
 	}
 
 	public static function deactivate() {
+		self::invalidate_caches();
+	}
+
+	/** Drop cached audit + statement results (transient and per-request). */
+	public static function invalidate_caches() {
+		delete_transient( ACCESSPROOF_WOO_AUDIT_TRANSIENT );
+		delete_transient( ACCESSPROOF_WOO_STATEMENT_TRANSIENT );
 		delete_transient( 'accessproof_woo_audit_lock' );
+		self::$audit_cache     = null;
+		self::$statement_cache = null;
+		self::$context_cache   = array();
+	}
+
+	public static function maybe_invalidate_caches( $post_id, $post = null ) {
+		$type = $post && isset( $post->post_type ) ? $post->post_type : get_post_type( $post_id );
+		if ( in_array( $type, array( 'product', 'product_variation', 'attachment', 'page', 'wp_template_part' ), true ) ) {
+			self::invalidate_caches();
+		}
+	}
+
+	public static function maybe_invalidate_on_option( $option ) {
+		if ( in_array( $option, array( 'widget_block', 'widget_text', 'widget_custom_html', 'nav_menu_locations' ), true ) ) {
+			self::invalidate_caches();
+		}
+	}
+
+	public static function maybe_invalidate_on_meta( $meta_id, $object_id, $meta_key ) {
+		if ( in_array( $meta_key, array( '_wp_attachment_image_alt', '_accessproof_decorative', '_product_image_gallery', '_thumbnail_id', '_product_attributes' ), true ) ) {
+			self::invalidate_caches();
+		}
 	}
 
 	/* -----------------------------------------------------------------
@@ -88,9 +136,12 @@ final class AccessProof_Woo {
 	 * ----------------------------------------------------------------- */
 
 	/**
-	 * Capability required for every screen and write in this plugin.
-	 * Shop managers (manage_woocommerce) can use it while WooCommerce is
-	 * active; otherwise site administrators (manage_options).
+	 * Capability required to view plugin screens / run the audit.
+	 * Shop managers (manage_woocommerce) can read and audit while
+	 * WooCommerce is active; otherwise site administrators
+	 * (manage_options). Writes additionally require object-level caps:
+	 * edit_post on each attachment for alt writes, edit_pages for the
+	 * statement draft, and manage_options for license changes.
 	 */
 	public static function capability() {
 		return class_exists( 'WooCommerce' ) ? 'manage_woocommerce' : 'manage_options';
@@ -99,6 +150,12 @@ final class AccessProof_Woo {
 	private static function require_capability() {
 		if ( ! current_user_can( self::capability() ) ) {
 			wp_die( esc_html__( 'You do not have permission to do this.', 'accessproof-woo' ) );
+		}
+	}
+
+	private static function require_manage_options() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'Only a site administrator can change the AccessProof license key.', 'accessproof-woo' ) );
 		}
 	}
 
@@ -165,6 +222,15 @@ final class AccessProof_Woo {
 			ACCESSPROOF_WOO_VERSION,
 			true
 		);
+		wp_localize_script(
+			'accessproof-woo-admin',
+			'accessproofWooI18n',
+			array(
+				'selectOne' => __( 'Tick at least one image to approve its draft alt text or mark it decorative.', 'accessproof-woo' ),
+				/* translators: %d: number of selected images. */
+				'confirm'   => __( 'Write the approved alt text (or decorative marking) for %d image(s)? Existing alt text on those images will be replaced.', 'accessproof-woo' ),
+			)
+		);
 	}
 
 	/* -----------------------------------------------------------------
@@ -177,16 +243,20 @@ final class AccessProof_Woo {
 	 * Coverage: published products (plus drafts if enabled in settings),
 	 * their featured and gallery images, and published variation images.
 	 * Counts are per unique attachment unless labelled "image uses".
-	 * Capped at 5,000 products / 5,000 variations per run so a huge
-	 * catalog cannot time out wp-admin; truncation is reported honestly.
+	 * Capped at 5,000 products / 5,000 variations scanned per run (the
+	 * variation cap counts every variation examined, with or without an
+	 * image) so a huge catalog cannot time out wp-admin; truncation is
+	 * reported honestly. Results are transient-cached for 6 hours and
+	 * invalidated on product/variation/attachment changes, or manually
+	 * via the "Refresh audit" button.
 	 *
 	 * @return array {
 	 *     counts, rows (prioritized issue rows), scanned_products,
 	 *     scanned_variations, truncated, statuses
 	 * }
 	 */
-	public static function audit_catalog() {
-		if ( null !== self::$audit_cache ) {
+	public static function audit_catalog( $force_refresh = false ) {
+		if ( ! $force_refresh && null !== self::$audit_cache ) {
 			return self::$audit_cache;
 		}
 
@@ -194,6 +264,17 @@ final class AccessProof_Woo {
 		$statuses = ! empty( $settings['include_drafts'] )
 			? array( 'publish', 'draft', 'private' )
 			: array( 'publish' );
+
+		if ( ! $force_refresh ) {
+			$cached = get_transient( ACCESSPROOF_WOO_AUDIT_TRANSIENT );
+			if ( is_array( $cached ) && isset( $cached['counts'], $cached['rows'], $cached['statuses'] )
+				&& $cached['statuses'] === $statuses
+				&& isset( $cached['plugin_version'] ) && ACCESSPROOF_WOO_VERSION === $cached['plugin_version'] ) {
+				$cached['from_cache']   = true;
+				self::$audit_cache      = $cached;
+				return self::$audit_cache;
+			}
+		}
 
 		$images    = array(); // attachment_id => row data.
 		$usages    = 0;
@@ -214,13 +295,24 @@ final class AccessProof_Woo {
 				$images[ $attachment_id ] = array(
 					'attachment_id' => $attachment_id,
 					'alt'           => (string) get_post_meta( $attachment_id, '_wp_attachment_image_alt', true ),
+					'decorative'    => (bool) get_post_meta( $attachment_id, '_accessproof_decorative', true ),
 					'contexts'      => array(),
+					'context_count' => 0,
+					'product_ids'   => array(),
 					'issues'        => array(),
 					'priority'      => 0,
 					'suggestion'    => '',
 				);
 			}
-			$images[ $attachment_id ]['contexts'][] = $context;
+			$images[ $attachment_id ]['context_count']++;
+			if ( ! empty( $context['product_id'] ) ) {
+				$images[ $attachment_id ]['product_ids'][ (int) $context['product_id'] ] = true;
+			}
+			// Cap stored contexts so a widely shared image cannot bloat
+			// memory/the transient; context_count/product_ids stay exact.
+			if ( count( $images[ $attachment_id ]['contexts'] ) < 10 ) {
+				$images[ $attachment_id ]['contexts'][] = $context;
+			}
 		};
 
 		// Products, in batches.
@@ -239,6 +331,23 @@ final class AccessProof_Woo {
 					'update_post_term_cache' => false,
 				)
 			);
+			$batch_ids = array_map( 'intval', $query->posts );
+			if ( ! empty( $batch_ids ) ) {
+				// Prime post/meta/term caches for the whole batch (no N+1).
+				_prime_post_caches( $batch_ids, true, true );
+				$attachment_ids = array();
+				foreach ( $batch_ids as $pid ) {
+					$thumb = (int) get_post_thumbnail_id( $pid );
+					if ( $thumb > 0 ) {
+						$attachment_ids[] = $thumb;
+					}
+					$gal = array_filter( array_map( 'intval', explode( ',', (string) get_post_meta( $pid, '_product_image_gallery', true ) ) ) );
+					$attachment_ids = array_merge( $attachment_ids, $gal );
+				}
+				if ( ! empty( $attachment_ids ) ) {
+					_prime_post_caches( array_values( array_unique( $attachment_ids ) ), false, true );
+				}
+			}
 			foreach ( $query->posts as $product_id ) {
 				if ( $scanned_products >= 5000 ) {
 					$truncated = true;
@@ -249,9 +358,10 @@ final class AccessProof_Woo {
 
 				$featured = (int) get_post_thumbnail_id( $product_id );
 				if ( $featured > 0 ) {
-					$ctx             = $context_base;
-					$ctx['role']     = __( 'Featured image', 'accessproof-woo' );
-					$ctx['position'] = 0;
+					$ctx                = $context_base;
+					$ctx['role']        = __( 'Featured image', 'accessproof-woo' );
+					$ctx['position']    = 0;
+					$ctx['view_number'] = 1;
 					$add_usage( $featured, $ctx );
 				}
 
@@ -259,9 +369,11 @@ final class AccessProof_Woo {
 				$gallery = array_filter( array_map( 'intval', explode( ',', (string) $gallery ) ) );
 				$pos     = 1;
 				foreach ( $gallery as $attachment_id ) {
-					$ctx             = $context_base;
-					$ctx['role']     = __( 'Gallery image', 'accessproof-woo' );
-					$ctx['position'] = $pos;
+					$ctx                = $context_base;
+					$ctx['role']        = __( 'Gallery image', 'accessproof-woo' );
+					$ctx['position']    = $pos;
+					// View 1 is the featured image when one exists.
+					$ctx['view_number'] = $featured > 0 ? $pos + 1 : $pos;
 					$add_usage( $attachment_id, $ctx );
 					$pos++;
 				}
@@ -269,8 +381,10 @@ final class AccessProof_Woo {
 			$paged++;
 		} while ( $paged <= (int) $query->max_num_pages );
 
-		// Variations.
-		$scanned_variations = 0;
+		// Variations. The cap counts every variation scanned, including
+		// imageless ones, so a huge imageless catalog cannot scan unbounded.
+		$scanned_variations      = 0;
+		$variations_with_images  = 0;
 		$paged              = 1;
 		do {
 			$query = new WP_Query(
@@ -285,22 +399,42 @@ final class AccessProof_Woo {
 					'update_post_term_cache' => false,
 				)
 			);
+			$batch_ids = array_map( 'intval', $query->posts );
+			if ( ! empty( $batch_ids ) ) {
+				_prime_post_caches( $batch_ids, false, true );
+				$related_ids = array();
+				foreach ( $batch_ids as $vid ) {
+					$thumb = (int) get_post_thumbnail_id( $vid );
+					if ( $thumb > 0 ) {
+						$related_ids[] = $thumb;
+					}
+					$parent = (int) wp_get_post_parent_id( $vid );
+					if ( $parent > 0 ) {
+						$related_ids[] = $parent;
+					}
+				}
+				if ( ! empty( $related_ids ) ) {
+					_prime_post_caches( array_values( array_unique( $related_ids ) ), true, true );
+				}
+			}
 			foreach ( $query->posts as $variation_id ) {
 				if ( $scanned_variations >= 5000 ) {
 					$truncated = true;
 					break 2;
 				}
+				$scanned_variations++;
 				$attachment_id = (int) get_post_thumbnail_id( $variation_id );
 				if ( $attachment_id <= 0 ) {
 					continue;
 				}
-				$scanned_variations++;
+				$variations_with_images++;
 				$parent_id = (int) wp_get_post_parent_id( $variation_id );
 				$ctx       = self::product_context( $parent_id > 0 ? $parent_id : (int) $variation_id );
 				$ctx['product_id']   = $parent_id > 0 ? $parent_id : (int) $variation_id;
 				$ctx['variation_id'] = (int) $variation_id;
 				$ctx['role']         = __( 'Variation image', 'accessproof-woo' );
 				$ctx['position']     = 0;
+				$ctx['view_number']  = 0;
 				$variation_attrs     = self::variation_attributes( (int) $variation_id );
 				if ( ! empty( $variation_attrs ) ) {
 					$ctx['attributes'] = $variation_attrs;
@@ -328,6 +462,7 @@ final class AccessProof_Woo {
 			'title_repeated' => 0,
 			'too_long'       => 0,
 			'broken_refs'    => $broken,
+			'decorative'     => 0,
 			'with_issues'    => 0,
 			'clean'          => 0,
 		);
@@ -336,7 +471,10 @@ final class AccessProof_Woo {
 			$alt  = trim( $row['alt'] );
 			$norm = self::normalize( $alt );
 
-			if ( '' === $alt ) {
+			if ( '' === $alt && ! empty( $row['decorative'] ) ) {
+				// Intentionally decorative: empty alt is correct, not missing.
+				$counts['decorative']++;
+			} elseif ( '' === $alt ) {
 				$row['issues'][] = 'missing';
 				$counts['missing']++;
 			} else {
@@ -403,13 +541,18 @@ final class AccessProof_Woo {
 		);
 
 		self::$audit_cache = array(
-			'counts'             => $counts,
-			'rows'               => $rows,
-			'scanned_products'   => $scanned_products,
-			'scanned_variations' => $scanned_variations,
-			'truncated'          => $truncated,
-			'statuses'           => $statuses,
+			'counts'                 => $counts,
+			'rows'                   => $rows,
+			'scanned_products'       => $scanned_products,
+			'scanned_variations'     => $scanned_variations,
+			'variations_with_images' => $variations_with_images,
+			'truncated'              => $truncated,
+			'statuses'               => $statuses,
+			'generated_at'           => time(),
+			'plugin_version'         => ACCESSPROOF_WOO_VERSION,
+			'from_cache'             => false,
 		);
+		set_transient( ACCESSPROOF_WOO_AUDIT_TRANSIENT, self::$audit_cache, 6 * HOUR_IN_SECONDS );
 		return self::$audit_cache;
 	}
 
@@ -418,6 +561,10 @@ final class AccessProof_Woo {
 	 * context display and alt-text draft suggestions.
 	 */
 	private static function product_context( $product_id ) {
+		$product_id = (int) $product_id;
+		if ( isset( self::$context_cache[ $product_id ] ) ) {
+			return self::$context_cache[ $product_id ];
+		}
 		$context = array(
 			'product_id'   => $product_id,
 			'variation_id' => 0,
@@ -426,47 +573,47 @@ final class AccessProof_Woo {
 			'attributes'   => array(),
 			'role'         => '',
 			'position'     => 0,
+			'view_number'  => 0,
 		);
 
+		// Term/meta caches are primed in batches by audit_catalog(), so
+		// these reads do not query per product. Deliberately no
+		// wc_get_product() here: instantiating a WC object per product
+		// (and again per variation parent) was the audit's N+1.
 		$terms = wp_get_post_terms( $product_id, 'product_cat', array( 'fields' => 'names' ) );
 		if ( is_array( $terms ) ) {
 			$context['categories'] = array_values( $terms );
 		}
 
-		if ( self::woo_active() ) {
-			$product = wc_get_product( $product_id );
-			if ( $product ) {
-				foreach ( $product->get_attributes() as $attribute ) {
-					if ( ! is_object( $attribute ) || ! method_exists( $attribute, 'get_options' ) ) {
-						continue;
-					}
-					$values = array();
-					if ( method_exists( $attribute, 'is_taxonomy' ) && $attribute->is_taxonomy() ) {
-						foreach ( $attribute->get_options() as $term_id ) {
-							$term = get_term( (int) $term_id );
-							if ( $term && ! is_wp_error( $term ) ) {
-								$values[] = $term->name;
-							}
-						}
-					} else {
-						foreach ( $attribute->get_options() as $value ) {
-							$values[] = (string) $value;
-						}
-					}
-					foreach ( $values as $value ) {
-						$value = trim( wp_strip_all_tags( $value ) );
-						if ( '' !== $value ) {
-							$context['attributes'][] = $value;
-						}
+		// Only single-valued attributes describe this product's image
+		// (e.g. one colour/material). Multi-valued attributes are option
+		// lists (every size) and would make drafts wrong; variation
+		// images get their specific values from variation_attributes().
+		$raw_attributes = get_post_meta( $product_id, '_product_attributes', true );
+		if ( is_array( $raw_attributes ) ) {
+			foreach ( $raw_attributes as $attribute ) {
+				if ( ! is_array( $attribute ) || empty( $attribute['name'] ) ) {
+					continue;
+				}
+				if ( ! empty( $attribute['is_taxonomy'] ) ) {
+					$values = wp_get_post_terms( $product_id, (string) $attribute['name'], array( 'fields' => 'names' ) );
+					$values = is_array( $values ) ? array_values( $values ) : array();
+				} else {
+					$values = array_filter( array_map( 'trim', explode( '|', isset( $attribute['value'] ) ? (string) $attribute['value'] : '' ) ) );
+				}
+				if ( 1 === count( $values ) ) {
+					$value = trim( wp_strip_all_tags( (string) reset( $values ) ) );
+					if ( '' !== $value ) {
+						$context['attributes'][] = $value;
 					}
 				}
 			}
 		}
 
-		$context['attributes'] = array_values( array_unique( $context['attributes'] ) );
+		$context['attributes']            = array_values( array_unique( $context['attributes'] ) );
+		self::$context_cache[ $product_id ] = $context;
 		return $context;
 	}
-
 	private static function variation_attributes( $variation_id ) {
 		$values = array();
 		$meta   = get_post_meta( $variation_id );
@@ -552,15 +699,19 @@ final class AccessProof_Woo {
 			}
 		}
 
-		$position = isset( $ctx['position'] ) ? (int) $ctx['position'] : 0;
-		if ( $position > 1 || in_array( 'duplicated', $row['issues'], true ) && $position > 0 ) {
+		// Gallery images always carry their view number so the featured
+		// image and first gallery image never get identical drafts.
+		$view = isset( $ctx['view_number'] ) ? (int) $ctx['view_number'] : 0;
+		if ( $view > 1 ) {
 			/* translators: %d: image position in the product gallery. */
-			$parts[] = sprintf( __( 'view %d', 'accessproof-woo' ), $position + 1 );
+			$parts[] = sprintf( __( 'view %d', 'accessproof-woo' ), $view );
 		}
 
 		$suggestion = implode( ' – ', $parts );
 		if ( self::normalize( $suggestion ) === $title_norm ) {
-			$suggestion .= ' – ' . __( 'product photo', 'accessproof-woo' );
+			// Draft-only differentiator; the merchant is told to check
+			// every draft against the actual photo before approving.
+			$suggestion .= ' – ' . __( 'shown in the online store', 'accessproof-woo' );
 		}
 
 		$length = function_exists( 'mb_strlen' ) ? mb_strlen( $suggestion, 'UTF-8' ) : strlen( $suggestion );
@@ -590,28 +741,65 @@ final class AccessProof_Woo {
 
 	/**
 	 * Look for an accessibility statement in published pages, navigation
-	 * menus (including footer locations) and text/block widgets.
+	 * menus (including footer locations), FSE template parts and
+	 * text/block widgets. Pages are found with a targeted title/slug/
+	 * content query plus common statement slugs, so stores with far
+	 * more than 200 pages are covered (evidence capped at 50 rows).
+	 * Detection terms are English only ("accessibility" /
+	 * "accessibility statement"): a statement published only under a
+	 * non-English title/slug (e.g. Barrierefreiheit, accessibilité)
+	 * will be missed, and that limit is shown to the merchant.
 	 * "Not detected" means not found in those places — a statement could
 	 * still exist in a theme template, PDF or external page, which this
 	 * check cannot see. That limitation is shown to the merchant.
+	 * Results are transient-cached for 6 hours (see invalidate_caches).
 	 */
 	public static function check_statement() {
 		if ( null !== self::$statement_cache ) {
 			return self::$statement_cache;
 		}
+		$cached = get_transient( ACCESSPROOF_WOO_STATEMENT_TRANSIENT );
+		if ( is_array( $cached ) && isset( $cached['detected'], $cached['evidence'] ) ) {
+			self::$statement_cache = $cached;
+			return self::$statement_cache;
+		}
 		$evidence = array();
+		$seen     = array();
 
-		// Published pages: title, slug or content mentioning a statement.
-		$page_ids = get_posts(
-			array(
-				'post_type'      => 'page',
-				'post_status'    => 'publish',
-				'posts_per_page' => 200,
-				'fields'         => 'ids',
-				'orderby'        => 'ID',
-				'order'          => 'ASC',
+		// Published pages via targeted query (not "first 200 pages"):
+		// title/slug mentioning accessibility, slug mentioning a
+		// statement, or content mentioning an accessibility statement.
+		global $wpdb;
+		$like_accessibility = '%' . $wpdb->esc_like( 'accessibility' ) . '%';
+		$like_statement     = '%' . $wpdb->esc_like( 'accessibility statement' ) . '%';
+		$like_statement_slug = '%' . $wpdb->esc_like( 'accessibility-statement' ) . '%';
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- targeted lookup; no WP_Query equivalent for title/slug/content LIKE.
+		$page_ids = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT ID FROM {$wpdb->posts}
+				WHERE post_type = 'page' AND post_status = 'publish'
+				AND ( post_title LIKE %s OR post_name LIKE %s OR post_name LIKE %s
+					OR post_content LIKE %s OR post_content LIKE %s )
+				ORDER BY ID ASC LIMIT 50",
+				$like_accessibility,
+				$like_accessibility,
+				$like_statement_slug,
+				$like_statement,
+				$like_statement_slug
 			)
 		);
+		$page_ids = is_array( $page_ids ) ? array_map( 'intval', $page_ids ) : array();
+		// Common statement slugs, in case titles/content use other words.
+		foreach ( array( 'accessibility', 'accessibility-statement', 'accessibility-policy', 'accessibility-information', 'statement-of-accessibility' ) as $slug ) {
+			$page = get_page_by_path( $slug, OBJECT, 'page' );
+			if ( $page && 'publish' === $page->post_status ) {
+				$page_ids[] = (int) $page->ID;
+			}
+		}
+		$page_ids = array_values( array_unique( $page_ids ) );
+		if ( ! empty( $page_ids ) ) {
+			_prime_post_caches( $page_ids, false, false );
+		}
 		foreach ( $page_ids as $page_id ) {
 			$title   = get_the_title( $page_id );
 			$slug    = (string) get_post_field( 'post_name', $page_id );
@@ -620,7 +808,8 @@ final class AccessProof_Woo {
 				|| false !== stripos( $slug, 'accessibility' )
 				|| false !== stripos( $content, 'accessibility statement' )
 				|| false !== stripos( $content, 'accessibility-statement' );
-			if ( $hit ) {
+			if ( $hit && ! isset( $seen[ 'page:' . $page_id ] ) ) {
+				$seen[ 'page:' . $page_id ] = true;
 				$evidence[] = array(
 					'source' => __( 'Published page', 'accessproof-woo' ),
 					'label'  => $title,
@@ -682,10 +871,32 @@ final class AccessProof_Woo {
 			}
 		}
 
+		// FSE template parts (footer/header parts often hold the link).
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- targeted lookup as above.
+		$part_ids = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT ID FROM {$wpdb->posts}
+				WHERE post_type = 'wp_template_part' AND post_status = 'publish'
+				AND ( post_content LIKE %s OR post_content LIKE %s )
+				ORDER BY ID ASC LIMIT 20",
+				$like_statement,
+				$like_statement_slug
+			)
+		);
+		if ( is_array( $part_ids ) && ! empty( $part_ids ) ) {
+			$evidence[] = array(
+				'source' => __( 'Template part (footer/header)', 'accessproof-woo' ),
+				'label'  => __( 'Accessibility statement mentioned in a template part', 'accessproof-woo' ),
+				'url'    => '',
+				'edit'   => admin_url( 'site-editor.php' ),
+			);
+		}
+
 		self::$statement_cache = array(
 			'detected' => ! empty( $evidence ),
 			'evidence' => $evidence,
 		);
+		set_transient( ACCESSPROOF_WOO_STATEMENT_TRANSIENT, self::$statement_cache, 6 * HOUR_IN_SECONDS );
 		return self::$statement_cache;
 	}
 
@@ -701,23 +912,52 @@ final class AccessProof_Woo {
 
 		$limitations = array();
 		if ( $counts['missing'] > 0 ) {
-			/* translators: %d: number of images. */
-			$limitations[] = sprintf( __( '%d product images currently have no alternative text, so screen-reader users may miss product information conveyed by those images. We are working through a prioritised fix list.', 'accessproof-woo' ), $counts['missing'] );
+			$limitations[] = sprintf(
+				/* translators: %d: number of images. */
+				_n( '%d product image currently has no alternative text, so screen-reader users may miss product information conveyed by that image. We are working through a prioritised fix list.', '%d product images currently have no alternative text, so screen-reader users may miss product information conveyed by those images. We are working through a prioritised fix list.', $counts['missing'], 'accessproof-woo' ),
+				$counts['missing']
+			);
 		}
 		if ( $counts['filename_only'] > 0 ) {
-			/* translators: %d: number of images. */
-			$limitations[] = sprintf( __( '%d product images use file names instead of descriptive alternative text.', 'accessproof-woo' ), $counts['filename_only'] );
+			$limitations[] = sprintf(
+				/* translators: %d: number of images. */
+				_n( '%d product image uses a file name instead of descriptive alternative text.', '%d product images use file names instead of descriptive alternative text.', $counts['filename_only'], 'accessproof-woo' ),
+				$counts['filename_only']
+			);
 		}
 		if ( $counts['duplicated'] > 0 ) {
-			/* translators: %d: number of images. */
-			$limitations[] = sprintf( __( '%d product images share identical alternative text with other images, which can make products hard to tell apart with a screen reader.', 'accessproof-woo' ), $counts['duplicated'] );
+			$limitations[] = sprintf(
+				/* translators: %d: number of images. */
+				_n( '%d product image shares identical alternative text with other images, which can make products hard to tell apart with a screen reader.', '%d product images share identical alternative text with other images, which can make products hard to tell apart with a screen reader.', $counts['duplicated'], 'accessproof-woo' ),
+				$counts['duplicated']
+			);
 		}
 		if ( $counts['title_repeated'] > 0 ) {
-			/* translators: %d: number of images. */
-			$limitations[] = sprintf( __( '%d product images repeat the product title as alternative text instead of describing the image.', 'accessproof-woo' ), $counts['title_repeated'] );
+			$limitations[] = sprintf(
+				/* translators: %d: number of images. */
+				_n( '%d product image repeats the product title as alternative text instead of describing the image.', '%d product images repeat the product title as alternative text instead of describing the image.', $counts['title_repeated'], 'accessproof-woo' ),
+				$counts['title_repeated']
+			);
+		}
+		if ( ! empty( $counts['too_long'] ) ) {
+			$limitations[] = sprintf(
+				/* translators: %d: number of images. */
+				_n( '%d product image has alternative text over 200 characters, which can be cumbersome with a screen reader.', '%d product images have alternative text over 200 characters, which can be cumbersome with a screen reader.', $counts['too_long'], 'accessproof-woo' ),
+				$counts['too_long']
+			);
+		}
+		if ( ! empty( $counts['broken_refs'] ) ) {
+			$limitations[] = sprintf(
+				/* translators: %d: number of broken image references. */
+				_n( '%d product image reference points to an attachment that no longer exists.', '%d product image references point to attachments that no longer exist.', $counts['broken_refs'], 'accessproof-woo' ),
+				$counts['broken_refs']
+			);
+		}
+		if ( ! empty( $audit['truncated'] ) ) {
+			$limitations[] = __( 'Our catalog is larger than the automated check covers in one run, so the counts in this statement are partial and more issues may exist in the unscanned part of the catalog.', 'accessproof-woo' );
 		}
 		if ( empty( $limitations ) ) {
-			$limitations[] = __( 'No catalog image alt-text issues were detected in our most recent automated check of published products. Automated checks cannot cover everything, so the manual-review items below still apply.', 'accessproof-woo' );
+			$limitations[] = __( 'No catalog image alt-text issues were detected in our most recent automated check. Automated checks cannot cover everything, so the manual-review items below still apply.', 'accessproof-woo' );
 		}
 		if ( '' !== trim( (string) $extra_limitations ) ) {
 			foreach ( preg_split( '/\r\n|\r|\n/', (string) $extra_limitations ) as $line ) {
@@ -738,7 +978,23 @@ final class AccessProof_Woo {
 			__( 'Zoom to 200% and reflow on small screens without loss of content or function.', 'accessproof-woo' ),
 		);
 
+		// Bracketed placeholders must never publish unnoticed: they are
+		// listed in a visible draft checklist at the top of the draft
+		// and wrapped in <strong> where they occur.
+		$placeholders = array();
+		if ( '' === $contact_email ) {
+			$placeholders[] = __( '[Add a monitored accessibility contact email before publishing.]', 'accessproof-woo' );
+		}
+		$placeholders[] = __( '[Add the relevant national enforcement body and link for your market before publishing.]', 'accessproof-woo' );
+
 		$out   = array();
+		$out[] = '<div class="accessproof-draft-checklist" style="border:2px solid #b32d2e;padding:12px 16px;margin-bottom:16px;">'
+			. '<p><strong>' . esc_html__( 'DRAFT — DO NOT PUBLISH YET. This statement was generated as a draft only and is not publish-ready until every item below is completed and this box is deleted:', 'accessproof-woo' ) . '</strong></p><ul>'
+			. '<li>' . esc_html__( 'Replace every [bracketed placeholder] with your real details.', 'accessproof-woo' ) . '</li>'
+			. '<li>' . esc_html__( 'Check the known-limitations list against your store and add anything the automated check cannot see.', 'accessproof-woo' ) . '</li>'
+			. '<li>' . esc_html__( 'Confirm the contact email is monitored and the reply aim is realistic.', 'accessproof-woo' ) . '</li>'
+			. '<li>' . esc_html__( 'Delete this checklist box, then publish and link the statement from your footer.', 'accessproof-woo' ) . '</li>'
+			. '</ul></div>';
 		$out[] = '<p>' . sprintf(
 			/* translators: 1: store name, 2: date. */
 			esc_html__( 'This accessibility statement applies to %1$s. It was prepared on %2$s from an automated check of our product catalog and site content, plus the manual-review items listed below. It describes what we have detected and what we are still working on; it is not a claim of full compliance with any standard or law.', 'accessproof-woo' ),
@@ -747,7 +1003,7 @@ final class AccessProof_Woo {
 		) . '</p>';
 
 		$out[] = '<h2>' . esc_html__( 'Our commitment', 'accessproof-woo' ) . '</h2>';
-		$out[] = '<p>' . esc_html__( 'We want everyone to be able to browse, choose and buy from our store. We aim to align our store with the Web Content Accessibility Guidelines (WCAG) 2.2 at level AA, and we re-check our catalog as products change. Where we fall short, we say so below.', 'accessproof-woo' ) . '</p>';
+		$out[] = '<p>' . esc_html__( 'We want everyone to be able to browse, choose and buy from our store. We aim to align our store with the Web Content Accessibility Guidelines (WCAG) 2.2 at level AA, and we aim to re-check our catalog as products change. Where we fall short, we say so below.', 'accessproof-woo' ) . '</p>';
 
 		$out[] = '<h2>' . esc_html__( 'Known limitations', 'accessproof-woo' ) . '</h2>';
 		$out[] = '<ul>';
@@ -773,17 +1029,23 @@ final class AccessProof_Woo {
 				(int) $response_days
 			) . '</p>';
 		} else {
-			$out[] = '<p>' . esc_html__( 'If you find a barrier on this store, or need product information in another format, please contact us using the details on our contact page. [Add a monitored accessibility contact email before publishing.]', 'accessproof-woo' ) . '</p>';
+			$out[] = '<p>' . esc_html__( 'If you find a barrier on this store, or need product information in another format, please contact us using the details on our contact page.', 'accessproof-woo' )
+				. ' <strong>' . esc_html__( '[Add a monitored accessibility contact email before publishing.]', 'accessproof-woo' ) . '</strong></p>';
 		}
 
 		$out[] = '<h2>' . esc_html__( 'Enforcement', 'accessproof-woo' ) . '</h2>';
-		$out[] = '<p>' . esc_html__( 'If you are not satisfied with our response, you may be able to raise the issue with the accessibility enforcement body in your country. [Add the relevant national body and link for your market before publishing.]', 'accessproof-woo' ) . '</p>';
+		$out[] = '<p>' . esc_html__( 'If you are not satisfied with our response, you may be able to raise the issue with the accessibility enforcement body in your country.', 'accessproof-woo' )
+			. ' <strong>' . esc_html__( '[Add the relevant national enforcement body and link for your market before publishing.]', 'accessproof-woo' ) . '</strong></p>';
 
 		$out[] = '<h2>' . esc_html__( 'How this statement was prepared', 'accessproof-woo' ) . '</h2>';
+		$scope_label = in_array( 'draft', $audit['statuses'], true )
+			? __( 'published, draft and private products', 'accessproof-woo' )
+			: __( 'published products', 'accessproof-woo' );
 		$out[] = '<p>' . sprintf(
-			/* translators: 1: number of products, 2: number of images, 3: statement detection result. */
-			esc_html__( 'Prepared with AccessProof for WooCommerce from a local check of %1$d published products and %2$d unique product images. An existing accessibility statement was %3$s in published pages, menus and widgets at the time of the check. Coverage is limited to catalog data and page content; theme templates and third-party services need separate manual review.', 'accessproof-woo' ),
+			/* translators: 1: number of products, 2: product scope, 3: number of images, 4: statement detection result. */
+			esc_html__( 'Prepared with AccessProof for WooCommerce from a local check of %1$d products (%2$s) and %3$d unique product images. An existing accessibility statement was %4$s in published pages, menus, template parts and widgets at the time of the check. Coverage is limited to catalog data and page content; theme templates and third-party services need separate manual review.', 'accessproof-woo' ),
 			(int) $audit['scanned_products'],
+			esc_html( $scope_label ),
 			(int) $counts['unique_images'],
 			$statement['detected']
 				? esc_html__( 'detected', 'accessproof-woo' )
@@ -1015,21 +1277,37 @@ final class AccessProof_Woo {
 		if ( is_wp_error( $response ) ) {
 			return array(
 				'status'  => 'unreachable',
-				'message' => __( 'The license service could not be reached. Your key is saved; free features are unaffected. Try “Validate now” again later.', 'accessproof-woo' ),
+				'message' => __( 'The license service could not be reached, so your key has not been checked yet — this does not mean the key is wrong. Your key is saved; free features are unaffected. Try “Validate now” again later.', 'accessproof-woo' ),
 				'plan'    => '',
 			);
 		}
 
-		$code = (int) wp_remote_retrieve_response_code( $response );
-		$body = json_decode( (string) wp_remote_retrieve_body( $response ), true );
+		$code   = (int) wp_remote_retrieve_response_code( $response );
+		$body   = json_decode( (string) wp_remote_retrieve_body( $response ), true );
+		$reason = is_array( $body ) && isset( $body['reason'] ) ? sanitize_key( (string) $body['reason'] ) : '';
+
 		if ( 200 === $code && is_array( $body ) && ! empty( $body['valid'] ) ) {
+			$registered = self::register_site( $license_key );
 			return array(
-				'status'  => 'valid',
-				'message' => __( 'License validated. Weekly re-scans, drift alerts and dated evidence packs are active for this store.', 'accessproof-woo' ),
-				'plan'    => isset( $body['plan'] ) ? sanitize_text_field( (string) $body['plan'] ) : '',
+				'status'     => 'valid',
+				'message'    => $registered
+					? __( 'License validated and this site is registered for the AccessProof founding pilot. Monitoring and evidence packs are being onboarded for founding-pilot stores; we will contact you to activate them. Free features keep working locally in the meantime.', 'accessproof-woo' )
+					: __( 'License validated. Site registration did not complete just now, so founding-pilot onboarding is not finished yet — press “Validate now” again later to retry registration. Free features are unaffected.', 'accessproof-woo' ),
+				'plan'       => isset( $body['plan'] ) ? sanitize_text_field( (string) $body['plan'] ) : ( isset( $body['tier'] ) ? sanitize_text_field( (string) $body['tier'] ) : '' ),
+				'registered' => $registered,
 			);
 		}
-		if ( 200 === $code || 401 === $code || 403 === $code || 404 === $code ) {
+		// Service-side configuration problems are NOT an invalid key and
+		// must never be reported to a paying customer as one.
+		if ( in_array( $reason, array( 'not_configured', 'not_yet_configured', 'service_not_configured' ), true ) || 503 === $code ) {
+			return array(
+				'status'  => 'not_configured',
+				'message' => __( 'Your key is saved, but the AccessProof license service is not fully configured yet (founding-pilot onboarding), so the key could not be checked. This does not mean your key is wrong. Free features are unaffected; try “Validate now” again later or contact hi@omnilert.tech.', 'accessproof-woo' ),
+				'plan'    => '',
+			);
+		}
+		if ( in_array( $reason, array( 'invalid', 'not_found', 'expired', 'not_active', 'revoked' ), true )
+			|| in_array( $code, array( 401, 403, 404 ), true ) ) {
 			return array(
 				'status'  => 'invalid',
 				'message' => __( 'That license key was not recognised for this store. Check the key, or the store URL on your subscription. Free features are unaffected.', 'accessproof-woo' ),
@@ -1038,9 +1316,43 @@ final class AccessProof_Woo {
 		}
 		return array(
 			'status'  => 'unreachable',
-			'message' => __( 'The license service returned an unexpected response. Your key is saved; free features are unaffected.', 'accessproof-woo' ),
+			'message' => __( 'The license service returned an unexpected response, so your key has not been checked yet — this does not mean the key is wrong. Your key is saved; free features are unaffected.', 'accessproof-woo' ),
 			'plan'    => '',
 		);
+	}
+
+	/**
+	 * Register this site for founding-pilot monitoring after a valid
+	 * license. Sends only the license key and home URL. Failure is
+	 * graceful: validation still counts, registration retries on the
+	 * next "Validate now".
+	 */
+	private static function register_site( $license_key ) {
+		$response = wp_remote_post(
+			ACCESSPROOF_WOO_REGISTER_URL,
+			array(
+				'timeout'   => 10,
+				'sslverify' => true,
+				'headers'   => array( 'Content-Type' => 'application/json' ),
+				'body'      => wp_json_encode(
+					array(
+						'license_key' => $license_key,
+						'site_url'    => home_url( '/' ),
+					)
+				),
+			)
+		);
+		if ( is_wp_error( $response ) ) {
+			return false;
+		}
+		$code = (int) wp_remote_retrieve_response_code( $response );
+		return $code >= 200 && $code < 300;
+	}
+	private static function license_notice_code( $result ) {
+		if ( 'valid' === $result['status'] && empty( $result['registered'] ) ) {
+			return 'license_valid_unregistered';
+		}
+		return 'license_' . $result['status'];
 	}
 
 	private static function store_license_result( $result ) {
@@ -1049,6 +1361,7 @@ final class AccessProof_Woo {
 			array(
 				'status'     => $result['status'],
 				'plan'       => $result['plan'],
+				'registered' => ! empty( $result['registered'] ),
 				'checked_at' => time(),
 			),
 			false
@@ -1066,6 +1379,9 @@ final class AccessProof_Woo {
 		$drafts = isset( $_POST['alt_draft'] ) && is_array( $_POST['alt_draft'] )
 			? map_deep( wp_unslash( $_POST['alt_draft'] ), 'sanitize_text_field' ) // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- sanitized via map_deep.
 			: array();
+		$decorative = isset( $_POST['decorative'] ) && is_array( $_POST['decorative'] )
+			? array_map( 'absint', array_keys( wp_unslash( $_POST['decorative'] ) ) ) // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- absint per key.
+			: array();
 
 		if ( isset( $_POST['approve_single'] ) ) {
 			$ids = array( absint( wp_unslash( $_POST['approve_single'] ) ) );
@@ -1082,14 +1398,29 @@ final class AccessProof_Woo {
 				$skipped++;
 				continue;
 			}
+			// Object-level check: shop-manager audit access alone must not
+			// allow writing alt text to arbitrary attachments.
+			if ( ! current_user_can( 'edit_post', $attachment_id ) ) {
+				$skipped++;
+				continue;
+			}
+			if ( in_array( $attachment_id, $decorative, true ) ) {
+				// Intentionally decorative: empty alt, explicitly marked.
+				update_post_meta( $attachment_id, '_wp_attachment_image_alt', '' );
+				update_post_meta( $attachment_id, '_accessproof_decorative', 1 );
+				$updated++;
+				continue;
+			}
 			$text = isset( $drafts[ $attachment_id ] ) ? trim( (string) $drafts[ $attachment_id ] ) : '';
 			if ( '' === $text ) {
 				$skipped++;
 				continue;
 			}
 			update_post_meta( $attachment_id, '_wp_attachment_image_alt', $text );
+			delete_post_meta( $attachment_id, '_accessproof_decorative' );
 			$updated++;
 		}
+		self::invalidate_caches();
 
 		self::redirect_with_notice(
 			'accessproof-woo-drafts',
@@ -1101,19 +1432,43 @@ final class AccessProof_Woo {
 		);
 	}
 
+	public static function handle_refresh_audit() {
+		self::require_capability();
+		check_admin_referer( 'accessproof_refresh_audit' );
+		self::invalidate_caches();
+		$page = isset( $_POST['return_page'] ) ? sanitize_key( wp_unslash( $_POST['return_page'] ) ) : 'accessproof-woo';
+		if ( ! in_array( $page, array( 'accessproof-woo', 'accessproof-woo-drafts', 'accessproof-woo-statement' ), true ) ) {
+			$page = 'accessproof-woo';
+		}
+		self::redirect_with_notice( $page, 'audit_refreshed' );
+	}
 	public static function handle_save_settings() {
 		self::require_capability();
 		check_admin_referer( 'accessproof_save_settings' );
 
-		$settings     = self::settings();
-		$old_key      = (string) $settings['license_key'];
-		$posted_key   = isset( $_POST['license_key'] ) ? sanitize_text_field( wp_unslash( $_POST['license_key'] ) ) : '';
-		$clear_key    = ! empty( $_POST['clear_license_key'] );
-		$key_changed  = false;
-
-		$settings['contact_email']  = isset( $_POST['contact_email'] )
-			? sanitize_email( wp_unslash( $_POST['contact_email'] ) )
+		$settings    = self::settings();
+		$old_key     = (string) $settings['license_key'];
+		// Preserve key characters sanitize_text_field would mangle; only
+		// strip whitespace/control characters.
+		$posted_key  = isset( $_POST['license_key'] )
+			? trim( preg_replace( '/[\s\x00-\x1F\x7F]+/', '', wp_unslash( $_POST['license_key'] ) ) ) // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- whitespace/control stripped above.
 			: '';
+		$clear_key   = ! empty( $_POST['clear_license_key'] );
+		$key_changed = false;
+
+		// License overwrite/clear is administrator-only, even though shop
+		// managers may view settings and run audits.
+		if ( ( $clear_key || ( '' !== $posted_key && $posted_key !== $old_key ) ) && ! current_user_can( 'manage_options' ) ) {
+			self::redirect_with_notice( 'accessproof-woo-settings', 'license_forbidden' );
+		}
+
+		$posted_email = isset( $_POST['contact_email'] ) ? trim( wp_unslash( $_POST['contact_email'] ) ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- validated with is_email below.
+		if ( '' !== $posted_email && ! is_email( $posted_email ) ) {
+			// Never silently blank an invalid email.
+			self::redirect_with_notice( 'accessproof-woo-settings', 'email_invalid' );
+		}
+		$settings['contact_email']  = '' !== $posted_email ? sanitize_email( $posted_email ) : '';
+		$old_include_drafts         = ! empty( $settings['include_drafts'] );
 		$settings['include_drafts'] = ! empty( $_POST['include_drafts'] ) ? 1 : 0;
 
 		if ( $clear_key ) {
@@ -1126,17 +1481,19 @@ final class AccessProof_Woo {
 		// Empty key field means "keep the saved key" (it is never re-displayed).
 
 		self::save_settings( $settings );
+		if ( $old_include_drafts !== (bool) $settings['include_drafts'] ) {
+			self::invalidate_caches();
+		}
 
 		if ( $key_changed ) {
 			$result = self::validate_license( $settings['license_key'] );
 			self::store_license_result( $result );
-			self::redirect_with_notice( 'accessproof-woo-settings', 'license_' . $result['status'] );
+			self::redirect_with_notice( 'accessproof-woo-settings', self::license_notice_code( $result ) );
 		}
 		self::redirect_with_notice( 'accessproof-woo-settings', 'settings_saved' );
 	}
-
 	public static function handle_validate_license() {
-		self::require_capability();
+		self::require_manage_options();
 		check_admin_referer( 'accessproof_validate_license' );
 		$settings = self::settings();
 		if ( '' === (string) $settings['license_key'] ) {
@@ -1144,11 +1501,14 @@ final class AccessProof_Woo {
 		}
 		$result = self::validate_license( (string) $settings['license_key'] );
 		self::store_license_result( $result );
-		self::redirect_with_notice( 'accessproof-woo-settings', 'license_' . $result['status'] );
+		self::redirect_with_notice( 'accessproof-woo-settings', self::license_notice_code( $result ) );
 	}
 
 	public static function handle_create_statement() {
 		self::require_capability();
+		if ( ! current_user_can( 'edit_pages' ) ) {
+			wp_die( esc_html__( 'You need the edit_pages capability to create a draft accessibility statement page.', 'accessproof-woo' ) );
+		}
 		check_admin_referer( 'accessproof_create_statement' );
 
 		$store_name    = isset( $_POST['store_name'] ) ? sanitize_text_field( wp_unslash( $_POST['store_name'] ) ) : get_bloginfo( 'name' );
@@ -1173,6 +1533,10 @@ final class AccessProof_Woo {
 		}
 		update_post_meta( $page_id, '_accessproof_generated', 1 );
 		update_post_meta( $page_id, '_accessproof_generated_at', time() );
+		// Draft-only: bracketed placeholders + checklist must be cleared
+		// by a human before publishing (see build_statement_html()).
+		update_post_meta( $page_id, '_accessproof_placeholders_pending', 1 );
+		self::invalidate_caches();
 
 		wp_safe_redirect(
 			add_query_arg(
@@ -1212,10 +1576,15 @@ final class AccessProof_Woo {
 	private static function notice_text( $code ) {
 		$notices = array(
 			'settings_saved'    => array( 'success', __( 'Settings saved.', 'accessproof-woo' ) ),
-			'license_valid'     => array( 'success', __( 'License validated. Weekly re-scans, drift alerts and dated evidence packs are active for this store.', 'accessproof-woo' ) ),
+			'license_valid'     => array( 'success', __( 'License validated and this site is registered for the AccessProof founding pilot. Monitoring and evidence packs are being onboarded for founding-pilot stores; we will contact you to activate them.', 'accessproof-woo' ) ),
+			'license_valid_unregistered' => array( 'warning', __( 'License validated, but site registration did not complete just now, so founding-pilot onboarding is not finished yet. Press “Validate now” again later to retry registration. Free features are unaffected.', 'accessproof-woo' ) ),
 			'license_invalid'   => array( 'error', __( 'That license key was not recognised for this store. Free features are unaffected.', 'accessproof-woo' ) ),
-			'license_unreachable' => array( 'warning', __( 'The license service could not be reached. Your key is saved and free features are unaffected; try “Validate now” later.', 'accessproof-woo' ) ),
+			'license_unreachable' => array( 'warning', __( 'The license service could not be reached, so your key has not been checked yet — this does not mean the key is wrong. Your key is saved and free features are unaffected; try “Validate now” later.', 'accessproof-woo' ) ),
+			'license_not_configured' => array( 'warning', __( 'Your key is saved, but the AccessProof license service is not fully configured yet (founding-pilot onboarding), so the key could not be checked. This does not mean your key is wrong. Free features are unaffected; try “Validate now” later or contact hi@omnilert.tech.', 'accessproof-woo' ) ),
+			'license_forbidden' => array( 'error', __( 'Only a site administrator can change or remove the AccessProof license key. No license change was saved.', 'accessproof-woo' ) ),
 			'license_missing'   => array( 'warning', __( 'Enter a license key first, then validate.', 'accessproof-woo' ) ),
+			'email_invalid'     => array( 'error', __( 'That contact email address is not valid, so settings were not saved. Fix the email and try again.', 'accessproof-woo' ) ),
+			'audit_refreshed'   => array( 'success', __( 'Audit cache cleared. Results below were re-scanned just now.', 'accessproof-woo' ) ),
 			'statement_failed'  => array( 'error', __( 'The draft statement page could not be created. Check your page permissions and try again.', 'accessproof-woo' ) ),
 			'alts_none'         => array( 'warning', __( 'No alt text was written. Select at least one image with non-empty draft text.', 'accessproof-woo' ) ),
 		);
@@ -1238,7 +1607,7 @@ final class AccessProof_Woo {
 			$skipped = isset( $_GET['apw_skipped'] ) ? absint( wp_unslash( $_GET['apw_skipped'] ) ) : 0;
 			echo '<div class="notice notice-success is-dismissible"><p>' . sprintf(
 				/* translators: 1: updated count, 2: skipped count. */
-				esc_html__( 'Alt text written for %1$d image(s). %2$d skipped (empty draft or invalid image).', 'accessproof-woo' ),
+				esc_html__( 'Alt text / decorative marking written for %1$d image(s). %2$d skipped (empty draft, invalid image, or no permission to edit that attachment).', 'accessproof-woo' ),
 				$updated,
 				$skipped
 			) . '</p></div>';
@@ -1256,23 +1625,49 @@ final class AccessProof_Woo {
 		echo '</div>';
 	}
 
-	private static function coverage_note( $audit ) {
+	private static function coverage_note( $audit, $return_page = 'accessproof-woo' ) {
 		$status_label = in_array( 'draft', $audit['statuses'], true )
 			? __( 'published, draft and private products', 'accessproof-woo' )
 			: __( 'published products', 'accessproof-woo' );
 		echo '<p class="description">' . sprintf(
-			/* translators: 1: product count, 2: variation count, 3: status label. */
-			esc_html__( 'Coverage: %1$d products and %2$d variation images scanned (%3$s; featured, gallery and variation images). Category counts are per unique image; one image used by several products is counted once. Theme templates, PDFs and third-party embeds are not covered.', 'accessproof-woo' ),
+			/* translators: 1: product count, 2: variations scanned, 3: variations with images, 4: status label. */
+			esc_html__( 'Coverage: %1$d products and %2$d variations scanned (%3$d with images; %4$s; featured, gallery and variation images). Category counts are per unique image; one image used by several products is counted once. Theme templates, PDFs and third-party embeds are not covered.', 'accessproof-woo' ),
 			(int) $audit['scanned_products'],
 			(int) $audit['scanned_variations'],
+			isset( $audit['variations_with_images'] ) ? (int) $audit['variations_with_images'] : (int) $audit['scanned_variations'],
 			esc_html( $status_label )
 		);
 		if ( ! empty( $audit['truncated'] ) ) {
-			echo ' ' . esc_html__( 'This catalog exceeds the 5,000-product / 5,000-variation per-run cap, so results are partial. Fix the highest-priority items and re-run.', 'accessproof-woo' );
+			echo ' <strong>' . esc_html__( 'Truncated: this catalog exceeds the 5,000-product / 5,000-variation per-run cap (variations counted with or without images), so results are partial and unscanned products may have more issues. Fix the highest-priority items, then refresh.', 'accessproof-woo' ) . '</strong>';
+		}
+		if ( ! empty( $audit['generated_at'] ) ) {
+			echo ' ' . sprintf(
+				/* translators: %s: date/time the audit was generated. */
+				esc_html__( 'Audit generated %s%s; it refreshes automatically when products or images change.', 'accessproof-woo' ),
+				esc_html( date_i18n( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), (int) $audit['generated_at'] ) ),
+				! empty( $audit['from_cache'] ) ? esc_html__( ' (cached)', 'accessproof-woo' ) : ''
+			);
 		}
 		echo '</p>';
+		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" class="apw-refresh-form">'
+			. '<input type="hidden" name="action" value="accessproof_refresh_audit">'
+			. '<input type="hidden" name="return_page" value="' . esc_attr( $return_page ) . '">';
+		wp_nonce_field( 'accessproof_refresh_audit' );
+		echo '<button type="submit" class="button">' . esc_html__( 'Refresh audit now', 'accessproof-woo' ) . '</button></form>';
 	}
 
+	/** Warning HTML when one attachment is shared by multiple products. */
+	private static function shared_warning( $row ) {
+		$product_count = isset( $row['product_ids'] ) ? count( $row['product_ids'] ) : 0;
+		if ( $product_count <= 1 ) {
+			return '';
+		}
+		return '<br><span class="apw-shared-warning">' . sprintf(
+			/* translators: %d: number of products sharing this image. */
+			esc_html__( 'Shared image: used by %d products. Alt text lives on the attachment, so approving writes it for every product using this image, and the draft is based on the first product listed. Check it fits all of them, or use separate image copies per product.', 'accessproof-woo' ),
+			$product_count
+		) . '</span>';
+	}
 	private static function issue_badges( $issues ) {
 		$out = '';
 		foreach ( $issues as $issue ) {
@@ -1291,9 +1686,10 @@ final class AccessProof_Woo {
 				: esc_html( $title ) )
 				. ' <span class="description">(' . esc_html( $ctx['role'] ) . ')</span>';
 		}
-		if ( count( $row['contexts'] ) > 3 ) {
-			/* translators: %d: number of additional products using this image. */
-			$labels[] = sprintf( esc_html__( '+%d more uses', 'accessproof-woo' ), count( $row['contexts'] ) - 3 );
+		$total_uses = isset( $row['context_count'] ) ? (int) $row['context_count'] : count( $row['contexts'] );
+		if ( $total_uses > 3 ) {
+			/* translators: %d: number of additional uses of this image. */
+			$labels[] = sprintf( esc_html__( '+%d more uses', 'accessproof-woo' ), $total_uses - 3 );
 		}
 		return implode( '<br>', $labels );
 	}
@@ -1337,6 +1733,7 @@ final class AccessProof_Woo {
 			array( __( 'Filename-only alt', 'accessproof-woo' ), $counts['filename_only'], 'filename_only' ),
 			array( __( 'Duplicated alt', 'accessproof-woo' ), $counts['duplicated'], 'duplicated' ),
 			array( __( 'Alt repeats title', 'accessproof-woo' ), $counts['title_repeated'], 'title_repeated' ),
+			array( __( 'Intentionally decorative (empty alt)', 'accessproof-woo' ), isset( $counts['decorative'] ) ? $counts['decorative'] : 0, '' ),
 			array( __( 'Images with no detected issue', 'accessproof-woo' ), $counts['clean'], '' ),
 		);
 		echo '<div class="apw-cards">';
@@ -1369,7 +1766,7 @@ final class AccessProof_Woo {
 			}
 			echo '</ul>';
 		} else {
-			echo '<p>' . esc_html__( 'Not detected in published pages, menus (including footer locations) or widgets. A statement in a theme template, PDF or external page would not be seen by this check.', 'accessproof-woo' )
+			echo '<p>' . esc_html__( 'Not detected in published pages, menus (including footer locations), template parts or widgets. Detection uses English terms only (“accessibility” / “accessibility statement”), so a statement published only under a non-English title or slug will be missed; a statement in a theme template, PDF or external page would also not be seen.', 'accessproof-woo' )
 				. ' <a href="' . esc_url( admin_url( 'admin.php?page=accessproof-woo-statement' ) ) . '">' . esc_html__( 'Generate an honest draft from these findings', 'accessproof-woo' ) . '</a>.</p>';
 		}
 
@@ -1401,7 +1798,7 @@ final class AccessProof_Woo {
 					: ( $row['priority'] >= 50 ? __( 'Medium', 'accessproof-woo' ) : __( 'Low', 'accessproof-woo' ) );
 				echo '<tr>';
 				echo '<td>' . wp_get_attachment_image( $row['attachment_id'], array( 48, 48 ), true, array( 'class' => 'apw-thumb' ) ) . '</td>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- core-generated img tag.
-				echo '<td>' . self::context_label( $row ) . '</td>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in context_label().
+				echo '<td>' . self::context_label( $row ) . self::shared_warning( $row ) . '</td>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in helpers.
 				echo '<td>' . ( '' === trim( $row['alt'] )
 					? '<em>' . esc_html__( '(empty)', 'accessproof-woo' ) . '</em>'
 					: esc_html( $row['alt'] ) ) . '</td>';
@@ -1418,8 +1815,8 @@ final class AccessProof_Woo {
 	public static function render_drafts() {
 		self::page_header( __( 'AccessProof — Alt-text drafts', 'accessproof-woo' ) );
 		$audit = self::audit_catalog();
-		self::coverage_note( $audit );
-		echo '<p>' . esc_html__( 'Drafts are built from each product name, its attributes and categories. Edit any draft, tick the images you approve, then apply. Nothing is written to your media library until you approve it here. Good alt text describes the image for someone who cannot see it — check each draft against the actual photo.', 'accessproof-woo' ) . '</p>';
+		self::coverage_note( $audit, 'accessproof-woo-drafts' );
+		echo '<p>' . esc_html__( 'Drafts are built from each product name, its attributes and categories. Edit any draft, tick the images you approve, then apply. Nothing is written to your media library until you approve it here. Good alt text describes the image for someone who cannot see it — check each draft against the actual photo. If an image is purely decorative and conveys no product information, tick Approve and “Decorative” for it instead of approving draft text: its alt stays intentionally empty and it stops counting as missing.', 'accessproof-woo' ) . '</p>';
 
 		if ( empty( $audit['rows'] ) ) {
 			echo '<p>' . esc_html__( 'No images need draft alt text right now.', 'accessproof-woo' ) . '</p>';
@@ -1443,18 +1840,23 @@ final class AccessProof_Woo {
 		echo '<th scope="col">' . esc_html__( 'Single', 'accessproof-woo' ) . '</th>';
 		echo '</tr></thead><tbody>';
 		foreach ( $rows as $row ) {
-			$id = (int) $row['attachment_id'];
+			$id       = (int) $row['attachment_id'];
+			$can_edit = current_user_can( 'edit_post', $id );
 			echo '<tr>';
 			echo '<td><label class="screen-reader-text" for="apw-select-' . esc_attr( (string) $id ) . '">' . esc_html__( 'Approve this draft', 'accessproof-woo' ) . '</label>'
-				. '<input type="checkbox" id="apw-select-' . esc_attr( (string) $id ) . '" name="selected[]" value="' . esc_attr( (string) $id ) . '"></td>';
+				. '<input type="checkbox" id="apw-select-' . esc_attr( (string) $id ) . '" name="selected[]" value="' . esc_attr( (string) $id ) . '"' . disabled( ! $can_edit, true, false ) . '></td>';
 			echo '<td>' . wp_get_attachment_image( $id, array( 64, 64 ), true, array( 'class' => 'apw-thumb' ) ) . '</td>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- core-generated img tag.
-			echo '<td>' . self::context_label( $row ) . '<br>' . self::issue_badges( $row['issues'] ) // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in helpers.
+			echo '<td>' . self::context_label( $row ) . self::shared_warning( $row ) . '<br>' . self::issue_badges( $row['issues'] ) // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in helpers.
 				. '<br><span class="description">' . esc_html__( 'Current:', 'accessproof-woo' ) . ' '
 				. ( '' === trim( $row['alt'] ) ? esc_html__( '(empty)', 'accessproof-woo' ) : esc_html( $row['alt'] ) )
-				. '</span></td>';
+				. '</span>'
+				. ( $can_edit ? '' : '<br><span class="description">' . esc_html__( 'You do not have permission to edit this attachment, so it cannot be approved here.', 'accessproof-woo' ) . '</span>' )
+				. '</td>';
 			echo '<td><label class="screen-reader-text" for="apw-draft-' . esc_attr( (string) $id ) . '">' . esc_html__( 'Draft alt text', 'accessproof-woo' ) . '</label>'
-				. '<input type="text" class="large-text" id="apw-draft-' . esc_attr( (string) $id ) . '" name="alt_draft[' . esc_attr( (string) $id ) . ']" value="' . esc_attr( $row['suggestion'] ) . '" maxlength="250"></td>';
-			echo '<td><button type="submit" class="button" name="approve_single" value="' . esc_attr( (string) $id ) . '">' . esc_html__( 'Approve', 'accessproof-woo' ) . '</button></td>';
+				. '<input type="text" class="large-text" id="apw-draft-' . esc_attr( (string) $id ) . '" name="alt_draft[' . esc_attr( (string) $id ) . ']" value="' . esc_attr( $row['suggestion'] ) . '" maxlength="250"' . disabled( ! $can_edit, true, false ) . '>'
+				. '<p><label><input type="checkbox" name="decorative[' . esc_attr( (string) $id ) . ']" value="1"' . disabled( ! $can_edit, true, false ) . '> '
+				. esc_html__( 'Decorative — empty alt is intentional (image conveys no product information)', 'accessproof-woo' ) . '</label></p></td>';
+			echo '<td><button type="submit" class="button" name="approve_single" value="' . esc_attr( (string) $id ) . '"' . disabled( ! $can_edit, true, false ) . '>' . esc_html__( 'Approve', 'accessproof-woo' ) . '</button></td>';
 			echo '</tr>';
 		}
 		echo '</tbody></table>';
@@ -1482,13 +1884,22 @@ final class AccessProof_Woo {
 				}
 				echo '</li>';
 			}
-			echo '</ul><p class="description">' . esc_html__( 'Detection only proves a page or link exists — not that its contents are accurate or current. Regenerate a draft below whenever findings change, and keep the published statement dated.', 'accessproof-woo' ) . '</p>';
+			echo '</ul><p class="description">' . esc_html__( 'Detection only proves a page or link exists — not that its contents are accurate or current. Detection uses English terms only (“accessibility” / “accessibility statement”). Regenerate a draft below whenever findings change, and keep the published statement dated.', 'accessproof-woo' ) . '</p>';
 		} else {
-			echo '<p>' . esc_html__( 'No accessibility statement was detected in published pages, menus (including footer locations) or widgets. If one exists in a theme template, PDF or external page, this check cannot see it — link it from your footer so customers (and auditors) can find it.', 'accessproof-woo' ) . '</p>';
+			echo '<p>' . esc_html__( 'No accessibility statement was detected in published pages, menus (including footer locations), template parts or widgets. Detection uses English terms only (“accessibility” / “accessibility statement”), so a statement published only under a non-English title or slug (for example Barrierefreiheit or accessibilité) will be missed. If one exists in a theme template, PDF or external page, this check also cannot see it — link it from your footer so customers (and auditors) can find it.', 'accessproof-woo' ) . '</p>';
 		}
 
+		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" class="apw-refresh-form">'
+			. '<input type="hidden" name="action" value="accessproof_refresh_audit">'
+			. '<input type="hidden" name="return_page" value="accessproof-woo-statement">';
+		wp_nonce_field( 'accessproof_refresh_audit' );
+		echo '<button type="submit" class="button">' . esc_html__( 'Re-check statement & refresh audit', 'accessproof-woo' ) . '</button></form>';
+
 		echo '<h2>' . esc_html__( 'Generate an honest draft', 'accessproof-woo' ) . '</h2>';
-		echo '<p>' . esc_html__( 'The draft is built from your actual catalog findings, lists known limitations and manual-review items, and never claims compliance. It is saved as a draft page for you to review, complete the bracketed items, publish, and link from your footer.', 'accessproof-woo' ) . '</p>';
+		echo '<p>' . esc_html__( 'The draft is built from your actual catalog findings, lists known limitations and manual-review items, and never claims compliance. It is saved as a draft page only — it is not publish-ready. The draft starts with a red checklist and [bracketed placeholders] that must be replaced and the checklist deleted before you publish and link it from your footer.', 'accessproof-woo' ) . '</p>';
+		if ( ! current_user_can( 'edit_pages' ) ) {
+			echo '<div class="notice notice-warning"><p>' . esc_html__( 'You can preview the draft below, but creating the draft page needs the edit_pages capability. Ask an editor or administrator to create it.', 'accessproof-woo' ) . '</p></div>';
+		}
 
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 		echo '<input type="hidden" name="action" value="accessproof_create_statement">';
@@ -1505,10 +1916,11 @@ final class AccessProof_Woo {
 			. '<td><textarea class="large-text" rows="4" id="apw-limitations" name="extra_limitations" placeholder="' . esc_attr__( 'One per line, e.g. Size-guide PDFs are not yet tagged for screen readers.', 'accessproof-woo' ) . '"></textarea>'
 			. '<p class="description">' . esc_html__( 'Added to the limitations detected automatically. Honesty here is the point of the statement.', 'accessproof-woo' ) . '</p></td></tr>';
 		echo '</tbody></table>';
-		echo '<p><button type="submit" class="button button-primary">' . esc_html__( 'Save draft statement page', 'accessproof-woo' ) . '</button></p>';
+		echo '<p><button type="submit" class="button button-primary"' . disabled( ! current_user_can( 'edit_pages' ), true, false ) . '>' . esc_html__( 'Save draft statement page (draft only — not publish-ready)', 'accessproof-woo' ) . '</button></p>';
 		echo '</form>';
 
 		echo '<h2>' . esc_html__( 'Preview (with the defaults above)', 'accessproof-woo' ) . '</h2>';
+		echo '<div class="notice notice-warning"><p>' . esc_html__( 'Preview only: the red checklist and [bracketed placeholders] below must be completed and removed before publishing. Do not publish the draft as-is.', 'accessproof-woo' ) . '</p></div>';
 		$preview = self::build_statement_html( get_bloginfo( 'name' ), $contact, 5, '' );
 		echo '<div class="apw-preview">' . wp_kses_post( $preview ) . '</div>';
 		self::page_footer();
@@ -1544,6 +1956,7 @@ final class AccessProof_Woo {
 		$license  = get_option( ACCESSPROOF_WOO_LICENSE_OPTION, array() );
 		$has_key  = '' !== (string) $settings['license_key'];
 		$masked   = $has_key ? '••••' . substr( (string) $settings['license_key'], -4 ) : '';
+		$is_admin = current_user_can( 'manage_options' );
 
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 		echo '<input type="hidden" name="action" value="accessproof_save_settings">';
@@ -1558,36 +1971,53 @@ final class AccessProof_Woo {
 			. '<input type="email" class="regular-text" id="apw-settings-contact" name="contact_email" value="' . esc_attr( $settings['contact_email'] ) . '">'
 			. '<p class="description">' . esc_html__( 'Default contact used in generated statements. Leave blank to use the site admin email.', 'accessproof-woo' ) . '</p></td></tr>';
 
-		echo '<tr><th scope="row"><label for="apw-license-key">' . esc_html__( 'License key (optional paid service)', 'accessproof-woo' ) . '</label></th><td>'
+		echo '<tr><th scope="row"><label for="apw-license-key">' . esc_html__( 'License key (optional paid founding pilot)', 'accessproof-woo' ) . '</label></th><td>'
 			. '<input type="password" class="regular-text" id="apw-license-key" name="license_key" value="" autocomplete="off" placeholder="'
-			. esc_attr( $has_key ? $masked . ' ' . __( '(saved — enter a new key to replace)', 'accessproof-woo' ) : __( 'Paste your AccessProof license key', 'accessproof-woo' ) ) . '">';
+			. esc_attr( $has_key ? $masked . ' ' . __( '(saved — enter a new key to replace)', 'accessproof-woo' ) : __( 'Paste your AccessProof license key', 'accessproof-woo' ) ) . '"'
+			. disabled( ! $is_admin, true, false ) . '>';
+		if ( ! $is_admin ) {
+			echo '<p class="description">' . esc_html__( 'Only a site administrator can add, replace, remove or validate the license key. Shop managers can still run audits and approve alt text for attachments they can edit.', 'accessproof-woo' ) . '</p>';
+		}
 		if ( $has_key ) {
-			echo '<p><label><input type="checkbox" name="clear_license_key" value="1"> ' . esc_html__( 'Remove saved license key', 'accessproof-woo' ) . '</label></p>';
+			echo '<p><label><input type="checkbox" name="clear_license_key" value="1"' . disabled( ! $is_admin, true, false ) . '> ' . esc_html__( 'Remove saved license key', 'accessproof-woo' ) . '</label></p>';
 			if ( is_array( $license ) && ! empty( $license['status'] ) ) {
 				$checked = ! empty( $license['checked_at'] )
 					? date_i18n( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), (int) $license['checked_at'] )
 					: '';
+				$status_labels = array(
+					'valid'          => __( 'valid', 'accessproof-woo' ),
+					'invalid'        => __( 'not recognised', 'accessproof-woo' ),
+					'unreachable'    => __( 'not checked — service unreachable (key may still be valid)', 'accessproof-woo' ),
+					'not_configured' => __( 'not checked — license service not fully configured yet (key may still be valid)', 'accessproof-woo' ),
+				);
+				$status_label  = isset( $status_labels[ $license['status'] ] ) ? $status_labels[ $license['status'] ] : $license['status'];
 				echo '<p class="description">' . sprintf(
-					/* translators: 1: license status, 2: plan, 3: date/time. */
-					esc_html__( 'Last validation: %1$s%2$s (%3$s).', 'accessproof-woo' ),
-					esc_html( $license['status'] ),
+					/* translators: 1: license status, 2: plan, 3: registration state, 4: date/time. */
+					esc_html__( 'Last validation: %1$s%2$s%3$s (%4$s).', 'accessproof-woo' ),
+					esc_html( $status_label ),
 					! empty( $license['plan'] ) ? ' — ' . esc_html( $license['plan'] ) : '',
+					! empty( $license['registered'] ) ? esc_html__( ' — site registered for founding pilot', 'accessproof-woo' ) : '',
 					esc_html( $checked )
 				) . '</p>';
 			}
 		}
 		echo '<p class="description">' . sprintf(
 			/* translators: %s: AccessProof website link. */
-			esc_html__( 'The free plugin is complete on its own. An optional paid AccessProof subscription (%s) adds an external service: weekly re-scans of your public store, drift alerts when new products break your baseline, and dated evidence packs. Store $29/mo, Agency $79/mo for 5 stores.', 'accessproof-woo' ),
+			esc_html__( 'The free plugin is complete on its own. An optional paid AccessProof subscription (%s) is currently a founding pilot: monitoring (weekly re-scans and drift alerts) and dated evidence packs are being onboarded store by store for founding-pilot customers and are not yet a fully automated, self-serve service. Do not subscribe expecting instant automated monitoring — founding-pilot activation is arranged with you after registration. Store $29/mo, Agency $79/mo for 5 stores.', 'accessproof-woo' ),
 			'<a href="' . esc_url( ACCESSPROOF_WOO_HOME_URL ) . '" target="_blank" rel="noopener noreferrer">accessproof.omnilert.tech</a>'
 		) . '</p>';
-		echo '<p class="description">' . esc_html__( 'External-service disclosure: when you save a new license key or press “Validate now”, this plugin sends only the license key and this site’s home URL to accessproof.omnilert.tech to check the subscription. No catalog, customer or order data is sent by this plugin, there is no tracking, and no other external calls are made. The paid re-scan service separately fetches your public store pages from our servers, as described on the website.', 'accessproof-woo' ) . '</p>';
+		echo '<p class="description">' . sprintf(
+			/* translators: 1: terms link, 2: privacy link. */
+			esc_html__( 'External-service disclosure: when an administrator saves a new license key or presses “Validate now”, this plugin sends only the license key and this site’s home URL to accessproof.omnilert.tech (license validation, and site registration after a valid license). No catalog, customer or order data is sent by this plugin, there is no tracking, and no other external calls are made. The free web grader on the website is separate and this plugin sends it nothing. Founding-pilot monitoring, once activated for your store, separately fetches your public store pages from our servers. Terms: %1$s · Privacy: %2$s', 'accessproof-woo' ),
+			'<a href="https://accessproof.omnilert.tech/terms" target="_blank" rel="noopener noreferrer">accessproof.omnilert.tech/terms</a>',
+			'<a href="https://accessproof.omnilert.tech/privacy" target="_blank" rel="noopener noreferrer">accessproof.omnilert.tech/privacy</a>'
+		) . '</p>';
 		echo '</td></tr>';
 		echo '</tbody></table>';
 		echo '<p><button type="submit" class="button button-primary">' . esc_html__( 'Save settings', 'accessproof-woo' ) . '</button></p>';
 		echo '</form>';
 
-		if ( $has_key ) {
+		if ( $has_key && $is_admin ) {
 			echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 			echo '<input type="hidden" name="action" value="accessproof_validate_license">';
 			wp_nonce_field( 'accessproof_validate_license' );

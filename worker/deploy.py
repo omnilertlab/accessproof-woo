@@ -22,16 +22,27 @@ def call(method, url, body, ctype):
     with urllib.request.build_opener(NoRedirect()).open(req, timeout=60) as r:
         return read_json_response(r)
 
+bindings = [
+    {"type": "plain_text", "name": "POLAR_ORGANIZATION_ID",
+     "text": "519cee5f-791a-4186-88a7-e9e62c417316"},
+    {"type": "plain_text", "name": "POLAR_BENEFIT_TIERS",
+     "text": json.dumps({STATE["benefit_store"]: "store",
+                         STATE["benefit_agency"]: "agency"})},
+]
+# D1 binding once the parent has created the database and recorded its id
+# in STATE.json (schema: worker/schema.sql). Until then the Worker fails
+# closed with storage_not_configured on license/fulfillment routes.
+if STATE.get("d1_database_id"):
+    bindings.append({"type": "d1", "name": "DB",
+                     "database_id": STATE["d1_database_id"]})
+
 metadata = {
     "main_module": "index.js",
     "compatibility_date": "2026-12-01",
-    "bindings": [
-        {"type": "plain_text", "name": "POLAR_ORGANIZATION_ID",
-         "text": "519cee5f-791a-4186-88a7-e9e62c417316"},
-        {"type": "plain_text", "name": "POLAR_BENEFIT_TIERS",
-         "text": json.dumps({STATE["benefit_store"]: "store",
-                             STATE["benefit_agency"]: "agency"})},
-    ],
+    "bindings": bindings,
+    # Never wipe secrets (POLAR_*, BADGE_SECRET, INTERNAL_RESCAN_SECRET,
+    # TELEGRAM_BOT_TOKEN) or an existing D1 binding on redeploy.
+    "keep_bindings": ["secret_text", "d1"],
 }
 script = open(SRC, "rb").read()
 boundary = uuid.uuid4().hex

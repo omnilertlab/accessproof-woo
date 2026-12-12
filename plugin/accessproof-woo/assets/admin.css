@@ -58,3 +58,12 @@
 @media (max-width: 782px) {
 	.apw-wrap .apw-table { display: block; overflow-x: auto; }
 }
+.apw-wrap .apw-shared-warning {
+	display: inline-block;
+	margin-top: 4px;
+	padding: 4px 8px;
+	border-left: 3px solid #dba617;
+	background: #fcf9e8;
+	color: #4a3d00;
+}
+.apw-wrap .apw-refresh-form { margin: 8px 0 16px; }

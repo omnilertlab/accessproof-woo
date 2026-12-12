@@ -16,3 +16,9 @@
 - Perpetual loop armed: cron accessproof-revenue-loop-4h (every 4h, Polar order poll = sale alerts until Telegram token set).
 - Blocked (Yuto paste, CF dashboard → accessproof Worker → Settings → Variables): POLAR_ACCESS_TOKEN (license validation), TELEGRAM_BOT_TOKEN (instant sale alerts). Everything else unblocked.
 - Bottleneck #1: distribution — WP.org submission next (account + screenshots), then directories/communities/SEO.
+
+## 2026-12-12 — Gauntlet NO-SHIP → fixes → v1.1.0 live
+- Red-team found paid fulfillment vaporware, forgeable badge/score, CPU DoS. Checkout CTAs pulled same hour (founding pilot mailto, 0 checkout links live).
+- Worker v1.1.0 deployed: signed badges (forged 403 live), score integrity (woocommerce.com 100→84 @75% coverage), CPU cap (10s→≤60ms), SSRF embeddings blocked, Standard-Webhooks-only (unsigned 401), license binding D1 caps Store 1/Agency 5, fulfillment MVP (register/evidence/scan-now/rescan-all), /terms /privacy /refunds live, 33/33 tests.
+- Plugin hardened: capabilities, transient cache, honest pilot copy, Tested up to 7.2. Real install proven via WP Playground: WP 7.2 + WooCommerce, activation ok.
+- Still blocked: POLAR_ACCESS_TOKEN + TELEGRAM_BOT_TOKEN Worker secrets (Yuto paste) — checkout stays pulled until re-review + secrets.
