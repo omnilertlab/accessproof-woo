@@ -1,0 +1,16 @@
+name = "accessproof"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Guardrails: NO cron triggers, NO KV namespaces, NO D1/R2 bindings in v1.
+# Public-read caching + rate limiting use the Cache API only (0 KV writes).
+# Re-scans are driven by the VM loop, never a Cloudflare Cron Trigger.
+
+# Non-secret config (secrets go through `wrangler secret put`, never here):
+# [vars]
+# POLAR_ORGANIZATION_ID = ""
+# POLAR_BENEFIT_TIERS = "{\"benefit_id_store\":\"store\",\"benefit_id_agency\":\"agency\"}"
+
+# Custom domain (parent enables after DNS): accessproof.omnilert.tech
+# routes = [{ pattern = "accessproof.omnilert.tech", custom_domain = true }]

@@ -1,0 +1,60 @@
+.apw-wrap .apw-cards {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+	gap: 12px;
+	margin: 16px 0;
+	max-width: 1100px;
+}
+.apw-wrap .apw-card {
+	background: #fff;
+	border: 1px solid #dcdcde;
+	border-radius: 6px;
+	padding: 14px 16px;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+.apw-wrap .apw-card-number {
+	font-size: 28px;
+	font-weight: 600;
+	line-height: 1.1;
+	font-variant-numeric: tabular-nums;
+}
+.apw-wrap .apw-card-label { color: #50575e; }
+.apw-wrap .apw-table { max-width: 1100px; margin: 12px 0; }
+.apw-wrap .apw-thumb { border-radius: 4px; object-fit: cover; }
+.apw-wrap .apw-badge {
+	display: inline-block;
+	padding: 2px 8px;
+	margin: 0 2px 4px 0;
+	border-radius: 999px;
+	font-size: 12px;
+	line-height: 1.6;
+	background: #f0f0f1;
+	color: #1d2327;
+	white-space: nowrap;
+}
+.apw-wrap .apw-badge-missing,
+.apw-wrap .apw-result-issue { background: #fcf0f1; color: #8a1f2d; }
+.apw-wrap .apw-badge-filename_only,
+.apw-wrap .apw-result-not_detected { background: #fcf9e8; color: #6e5a00; }
+.apw-wrap .apw-badge-duplicated,
+.apw-wrap .apw-badge-title_repeated,
+.apw-wrap .apw-result-manual { background: #eef4fb; color: #174a7c; }
+.apw-wrap .apw-result-detected { background: #edf7ed; color: #1e5c2e; }
+.apw-wrap .apw-evidence { list-style: disc; margin-left: 20px; }
+.apw-wrap .apw-preview {
+	max-width: 760px;
+	background: #fff;
+	border: 1px solid #dcdcde;
+	border-radius: 6px;
+	padding: 8px 24px 16px;
+}
+.apw-wrap .apw-footer {
+	margin-top: 28px;
+	color: #646970;
+	max-width: 1100px;
+}
+@media (max-width: 782px) {
+	.apw-wrap .apw-table { display: block; overflow-x: auto; }
+}
