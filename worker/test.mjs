@@ -1135,5 +1135,33 @@ await test("H5: cancellation/refund webhooks deactivate matched sites only", asy
   assert.equal(db2.sites[0].deactivation_reason, "order_refunded");
 });
 
+await test("SEO guides: 3 pages live, claim-safe, grader entry, sitemap/llms/HEAD", async () => {
+  for (const path of ["/eaa-checker", "/woocommerce-accessibility",
+      "/accessibility-statement-generator"]) {
+    const res = await handleRequest(req(path), {});
+    assert.equal(res.status, 200, path);
+    const html = await res.text();
+    assert.match(html, /Not legal advice or a legal audit/, path);
+    assert.ok(!/compliant|violates|certified/i.test(html), path + " claim rule");
+    assert.ok(!html.includes("buy.polar.sh"), path + " checkout stays pulled");
+    assert.match(html, /<form action="\/" method="get">/, path + " grader entry");
+    assert.match(html, /name="url"/, path);
+    assert.match(html, new RegExp('rel="canonical" href="https://accessproof\\.example' + path.replaceAll("/", "\\/") + '"'), path);
+    assert.match(html, /FAQPage/, path);
+    assert.match(html, /hi@omnilert\.tech/, path);
+    const head = await handleRequest(req(path, { method: "HEAD" }), {});
+    assert.equal(head.status, 200, path + " HEAD");
+    assert.equal(await head.text(), "", path + " HEAD empty");
+  }
+  const sitemap = await (await handleRequest(req("/sitemap.xml"), {})).text();
+  for (const path of ["/eaa-checker", "/woocommerce-accessibility",
+      "/accessibility-statement-generator"]) assert.match(sitemap, new RegExp(path));
+  const llms = await (await handleRequest(req("/llms.txt"), {})).text();
+  assert.match(llms, /\/eaa-checker/); assert.match(llms, /\/woocommerce-accessibility/);
+  const home = await (await handleRequest(req("/"), {})).text();
+  assert.match(home, /\/eaa-checker/, "footer internal link");
+});
+
+
 globalThis.fetch = realFetch;
 console.log("\n" + passed + " tests passed");

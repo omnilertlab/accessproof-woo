@@ -64,7 +64,6 @@ final class AccessProof_Woo {
 	private static $context_cache = array();
 
 	public static function init() {
-		load_plugin_textdomain( 'accessproof-woo', false, dirname( plugin_basename( ACCESSPROOF_WOO_FILE ) ) . '/languages' );
 		add_action( 'admin_menu', array( __CLASS__, 'register_menus' ) );
 		add_action( 'admin_post_accessproof_refresh_audit', array( __CLASS__, 'handle_refresh_audit' ) );
 		// Invalidate cached audit/statement results when relevant data changes.
@@ -2482,8 +2481,8 @@ final class AccessProof_Woo {
 			echo '<div class="notice notice-success is-dismissible"><p>' . sprintf(
 				/* translators: 1: updated count, 2: skipped count. */
 				esc_html__( 'Alt text / decorative marking written for %1$d image(s). %2$d skipped (empty draft, invalid image, or no permission to edit that attachment).', 'accessproof-woo' ),
-				$updated,
-				$skipped
+				esc_html( (string) $updated ),
+				esc_html( (string) $skipped )
 			) . '</p></div>';
 		} elseif ( 'scan_done' === $code ) {
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only scan summary, integers only.
@@ -2499,18 +2498,18 @@ final class AccessProof_Woo {
 			echo '<div class="notice notice-' . ( $drift_alert ? 'warning' : 'success' ) . ' is-dismissible"><p>' . sprintf(
 				/* translators: 1: score, 2: coverage suffix, 3: drift/change suffix. */
 				esc_html__( 'Scan complete: %1$d/100%2$s. The dated result was stored in your evidence pack.%3$s', 'accessproof-woo' ),
-				$score,
+				esc_html( (string) $score ),
 				$coverage >= 0 ? sprintf(
 					/* translators: %d: coverage percent. */
 					esc_html__( ' (coverage %d%%)', 'accessproof-woo' ),
-					$coverage
+					esc_html( (string) $coverage )
 				) : '',
 				$drift_alert
 					? ' ' . sprintf(
 						/* translators: 1: signed score change, 2: regressed check count. */
 						esc_html__( 'Drift alert: change versus the previous scan is %1$s with %2$d regressed check(s) — open the evidence pack for the dated findings.', 'accessproof-woo' ),
 						esc_html( 999 === $delta ? '—' : ( $delta > 0 ? '+' : '' ) . (string) $delta ),
-						$regressions
+						esc_html( (string) $regressions )
 					)
 					: ( 999 !== $delta ? ' ' . sprintf(
 						/* translators: %s: signed score change. */
@@ -2561,7 +2560,7 @@ final class AccessProof_Woo {
 		if ( ! empty( $audit['generated_at'] ) ) {
 			echo ' ' . sprintf(
 				/* translators: %s: date/time the audit was generated. */
-				esc_html__( 'Audit generated %s%s; it refreshes automatically when products or images change.', 'accessproof-woo' ),
+				esc_html__( 'Audit generated %1$s%2$s; it refreshes automatically when products or images change.', 'accessproof-woo' ),
 				esc_html( date_i18n( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), (int) $audit['generated_at'] ) ),
 				! empty( $audit['from_cache'] ) ? esc_html__( ' (cached)', 'accessproof-woo' ) : ''
 			);

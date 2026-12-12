@@ -10,12 +10,12 @@
 // pilot mailto only) until fulfillment passes QA. Do not re-add buy links
 // here; Polar checkout URLs live in STATE.json, not in this file.
 
-export const VERSION = "1.2.0";
+export const VERSION = "1.3.0";
 const SERVICE = "accessproof";
 const CONTACT = "hi@omnilert.tech";
 const ENTITY = "Mehraban Hamavandy (trading as OmniLertLab) · London, United Kingdom";
 const TELEGRAM_CHAT_ID = "-1005765585746";
-const UA = "AccessProof-Grader/1.2 (+https://accessproof.omnilert.tech; " + CONTACT + ")";
+const UA = "AccessProof-Grader/1.3 (+https://accessproof.omnilert.tech; " + CONTACT + ")";
 const PLUGIN_REPO_URL = "https://github.com/omnilertlab/accessproof-woo";
 
 // CPU/memory bounds. Analysed HTML is hard-capped; larger pages are
@@ -1194,7 +1194,7 @@ function footerHtml() {
 <a class="brand" href="/">${SHIELD_SVG}AccessProof</a>
 <p>${ENTITY} · <a href="mailto:${CONTACT}">${CONTACT}</a></p>
 <nav aria-label="Legal">
-<a href="/terms">Terms</a><a href="/privacy">Privacy</a><a href="/refunds">Refunds</a><a href="/evidence/sample">Sample evidence pack</a><a href="${PLUGIN_REPO_URL}">Plugin on GitHub</a>
+<a href="/eaa-checker">EAA checker</a><a href="/woocommerce-accessibility">WooCommerce accessibility</a><a href="/accessibility-statement-generator">Statement generator</a><a href="/terms">Terms</a><a href="/privacy">Privacy</a><a href="/refunds">Refunds</a><a href="/evidence/sample">Sample evidence pack</a><a href="${PLUGIN_REPO_URL}">Plugin on GitHub</a>
 </nav>
 <p>Continuous technical baseline monitoring. Not legal advice or a legal audit.</p>
 </div></footer>`;
@@ -1478,6 +1478,135 @@ ${footerHtml()}
 </body>
 </html>`;
 }
+
+/* ---------------- SEO guide pages (LAUNCH_PLAN §5) ----------------
+ * Three answer-first guides, each with a working grader entry form
+ * (GET /?url=…#grader — landing prefills, visitor presses Run check;
+ * never auto-scans). Claim rules apply: detected/not detected, no
+ * compliance determination, footer line on every page. */
+const SEO_PAGES = {
+  "/eaa-checker": {
+    title: "EAA checker for WooCommerce stores — free baseline check",
+    description: "Free EAA technical-baseline checker for WooCommerce: accessibility-statement presence, product image alt text, heading order and form labels on one page, with coverage and limitations stated. Not legal advice or a legal audit.",
+    h1: "EAA checker: what a technical check can — and cannot — tell you",
+    lede: "The European Accessibility Act has applied to e-commerce services since 28 June 2025. This free checker looks for the provable technical-baseline gaps on one page of your store — statement presence, image alt text, heading order, form labels — and states its coverage honestly.",
+    sections: [
+      ["What does this EAA checker actually check?", "One public page, fetched as static HTML: whether an accessibility-statement link is detected, image alt-text coverage (missing, empty and duplicated alt), heading order, form label basics, page language and title/meta basics. Every finding is phrased as detected or not detected, with how much was sampled. If alt text or form labels could not be sampled, the score is capped and the coverage is shown next to it."],
+      ["What can it not establish?", "A one-page automated check cannot establish that a store meets the EAA, and AccessProof never makes that determination. Keyboard flow, focus order, contrast in context, screen-reader experience, PDFs and third-party embeds all need human review. Treat the result as a dated baseline and a fix list — not a legal conclusion."],
+      ["Why does the accessibility statement matter?", "It is the public record shoppers and regulators can find first. A statement that matches your actual findings — including known limitations and manual-review items — is more credible than boilerplate. Our <a href=\"/accessibility-statement-generator\">statement generator guide</a> shows the honest structure, and the free plugin drafts one from your real catalog audit."],
+      ["What should you do after the check?", "Fix the worst findings first (usually missing product-image alt text), publish or correct your accessibility statement, then re-check. The free plugin audits your whole catalog in wp-admin; paid plans re-scan weekly and keep dated evidence packs so changes are recorded, not remembered. See <a href=\"/#pricing\">pricing</a> or the <a href=\"/woocommerce-accessibility\">WooCommerce accessibility guide</a>."],
+    ],
+    faq: [
+      ["Is this EAA checker free?", "Yes. The grader is zero-login and free. The WordPress plugin's local catalog audit is also free; paid plans add weekly re-scans, drift alerts and dated evidence packs."],
+      ["Does a high score mean my store meets the EAA?", "No. The score summarises detected technical-baseline signals on one sampled page, with coverage stated. It is not a legal determination. Continuous technical baseline monitoring. Not legal advice or a legal audit."],
+    ],
+  },
+  "/accessibility-statement-generator": {
+    title: "Accessibility statement generator for WooCommerce — honest draft, not boilerplate",
+    description: "Generate an honest accessibility statement from your actual WooCommerce findings: known limitations and manual-review items listed, never a compliance claim. Free checker plus plugin generator. Not legal advice or a legal audit.",
+    h1: "Accessibility statement generator: a draft from your findings, not boilerplate",
+    lede: "Most accessibility statements fail the same way: copied text claiming more than the store can prove. AccessProof drafts your statement from what its audit actually detected — and lists what still needs manual review.",
+    sections: [
+      ["What should an honest accessibility statement contain?", "Who operates the store and how to contact them about accessibility; which standard you are working towards; what you have checked and when; known limitations stated plainly (for example product images still missing alt text); manual-review items you have not yet assessed; and how shoppers can report a barrier. Dates matter: a statement with a check date and a fix list is evidence; undated boilerplate is decoration."],
+      ["How does the AccessProof generator work?", "The free plugin audits your catalog alt text, checkout basics and existing statement presence in wp-admin, then builds a draft statement from those findings. The draft is saved as a draft page only, starts with a visible checklist and bracketed placeholders, and is not publish-ready until you review it, replace the placeholders, publish it and link it from your footer. It never claims compliance."],
+      ["Check your current statement first", "Run the free checker below on your homepage: it reports whether a statement link is detected on that page. Not detected usually means the statement is missing, unlinked from the footer, or published under a title the checker cannot recognise — all worth fixing, because shoppers and auditors look in the footer first."],
+      ["Keep it current", "A statement goes stale as products change. Paid plans re-scan weekly, alert you when new products break the baseline you fixed, and keep dated evidence packs (findings, coverage, scan history, manual-review items) behind the statement. Start with the <a href=\"/eaa-checker\">EAA checker</a> or read the <a href=\"/woocommerce-accessibility\">WooCommerce accessibility guide</a>."],
+    ],
+    faq: [
+      ["Does the generator publish the statement for me?", "No. It creates a draft page with a checklist and placeholders. You review, complete, publish and link it from your footer yourself — nothing is auto-published."],
+      ["Can I use the statement as proof my store meets the EAA?", "No. The statement records what was checked, what was found and what remains for manual review. That honesty is the point. Continuous technical baseline monitoring. Not legal advice or a legal audit."],
+    ],
+  },
+  "/woocommerce-accessibility": {
+    title: "WooCommerce accessibility: catalog alt text, checkout labels and evidence",
+    description: "WooCommerce accessibility guide: the four product-image alt-text failure classes, checkout label and error basics, heading order, and how to keep dated evidence. Free grader and plugin. Not legal advice or a legal audit.",
+    h1: "WooCommerce accessibility starts in your catalog",
+    lede: "For most WooCommerce stores the biggest provable gaps are not exotic: product images screen readers cannot describe, checkout fields without real labels, and no findable accessibility statement. Here is how each failure class works and how to fix it.",
+    sections: [
+      ["The four alt-text failure classes", "<strong>Missing</strong> — no alt text at all, including variation images merchants forget exist. <strong>Filename-only</strong> — alt text like IMG_2041, which tells a screen-reader shopper nothing. <strong>Duplicated</strong> — the same alt copied across different images. <strong>Title-repeated</strong> — alt that just repeats the product title. The free plugin counts all four across featured, gallery and variation images, worst first, and drafts replacements from product names, attributes and categories for your approval — nothing saves without it. Purely decorative images can be marked decorative so they stop counting as missing."],
+      ["Checkout label and error basics", "Every checkout field needs a real, programmatically associated label — a placeholder or title attribute alone is not a label. Errors should be announced and tied to the field, not shown by colour alone. AccessProof checks what WordPress and WooCommerce APIs can prove (checkout type, defined field labels, heading order, empty-titled menu items) and marks rendered-page items — keyboard flow, contrast, error announcements, icon-button names — as manual review instead of guessing."],
+      ["Headings, menus and icon-only controls", "Heading order is how screen-reader shoppers skim. Skipped levels and empty headings break that map, and icon-only buttons without accessible names are unlabelled controls. The grader samples heading order on one page; the plugin checks shop/product content and menu items locally."],
+      ["Manual checks worth doing yourself", "Tab through your checkout with the keyboard only and confirm you can see focus and complete an order. Zoom to 200% and check nothing is cut off. Try your product page with a screen reader and listen to how images are announced. Then publish an <a href=\"/accessibility-statement-generator\">honest accessibility statement</a> listing what you found and what is left. Run the free checker below first, or the <a href=\"/eaa-checker\">EAA checker guide</a> for the regulatory context."],
+    ],
+    faq: [
+      ["Is an accessibility overlay widget enough for WooCommerce?", "AccessProof is not an overlay and injects no storefront script. It audits your real catalog and checkout data in wp-admin, and every fix is a real content change you approve."],
+      ["What does the free plugin check that the grader cannot?", "The grader samples one public page. The plugin audits your whole published catalog (featured, gallery and variation images), statement presence across pages/menus/widgets, and checkout/template basics locally — no account, no tracking, no external calls in the free tier."],
+    ],
+  },
+};
+
+function seoPageHtml(origin, nonce, path) {
+  const page = SEO_PAGES[path];
+  const jsonLd = JSON.stringify({
+    "@context": "https://schema.org",
+    "@graph": [
+      { "@type": "WebPage", name: page.title, url: origin + path,
+        description: page.description,
+        isPartOf: { "@type": "WebSite", name: "AccessProof for WooCommerce", url: origin + "/" } },
+      { "@type": "FAQPage", mainEntity: page.faq.map(([q, a]) => ({
+          "@type": "Question", name: q,
+          acceptedAnswer: { "@type": "Answer", text: a } })) },
+    ],
+  }).replaceAll("<", "\\u003c");
+  const sections = page.sections.map(([h, body]) =>
+    `<section><div class="wrap legal"><h2>${h}</h2><p>${body}</p></div></section>`).join("\n");
+  const faq = page.faq.map(([q, a]) =>
+    `<details><summary>${escapeHtml(q)}</summary><p>${escapeHtml(a)}</p></details>`).join("\n");
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(page.title)} — AccessProof</title>
+<meta name="description" content="${escapeHtml(page.description)}">
+<link rel="canonical" href="${origin}${path}">
+<meta property="og:title" content="${escapeHtml(page.title)}">
+<meta property="og:description" content="${escapeHtml(page.description)}">
+<meta property="og:type" content="article">
+<meta property="og:url" content="${origin}${path}">
+<meta property="og:image" content="${origin}/og.svg">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">${jsonLd}</script>
+<style nonce="${nonce}">${pageCss()}</style>
+</head>
+<body>
+<a class="skip" href="#grader">Skip to the free checker</a>
+<header><div class="wrap nav">
+<a class="brand" href="/">${SHIELD_SVG}AccessProof <small>for WooCommerce</small></a>
+<nav aria-label="Primary">
+<a href="/eaa-checker">EAA checker</a>
+<a href="/woocommerce-accessibility">WooCommerce accessibility</a>
+<a href="/accessibility-statement-generator">Statement generator</a>
+<a class="cta-link" href="/#grader">Free grader</a>
+</nav></div></header>
+<main id="main">
+<div class="wrap hero">
+<p class="eyebrow">Free checker · No signup</p>
+<h1>${escapeHtml(page.h1)}</h1>
+<p class="lede">${escapeHtml(page.lede)}</p>
+<div class="grader" id="grader">
+<form action="/" method="get">
+<label for="seo-scan-url">Check your store homepage</label>
+<div class="row">
+<input id="seo-scan-url" name="url" type="text" inputmode="url" autocomplete="url" placeholder="your-store.example or https://your-store.example/" required>
+<button type="submit">Run free check</button>
+</div>
+</form>
+<p class="hint">Opens the free grader with your URL filled in — you press “Run check” there. One public page, detected/not-detected findings, coverage and limitations stated. Continuous technical baseline monitoring. Not legal advice or a legal audit.</p>
+</div>
+</div>
+${sections}
+<section id="faq"><div class="wrap legal">
+<h2>Frequently asked questions</h2>
+${faq}
+<p>Questions: <a href="mailto:${CONTACT}">${CONTACT}</a> · <a href="/#pricing">Pricing</a> · <a href="/evidence/sample">Sample evidence pack</a></p>
+</div></section>
+</main>
+${footerHtml()}
+</body>
+</html>`;
+}
+
 
 const LEGAL_UPDATED = "Last updated: 12 December 2026.";
 
@@ -2776,6 +2905,8 @@ async function handlePolarWebhook(request, env, ctx) {
 
 const HEAD_PATHS = new Set([
   "/", "/terms", "/privacy", "/refunds", "/health", "/llms.txt",
+  "/eaa-checker", "/woocommerce-accessibility",
+  "/accessibility-statement-generator",
   "/robots.txt", "/sitemap.xml", "/favicon.ico", "/og.svg",
   "/evidence/sample", "/badge.svg",
 ]);
@@ -2803,6 +2934,10 @@ async function routeRequest(request, env = {}, ctx = null) {
   if (path === "/" && method === "GET") {
     const nonce = newNonce();
     return htmlPage(landingHtml(origin, nonce), nonce);
+  }
+  if (SEO_PAGES[path] && method === "GET") {
+    const nonce = newNonce();
+    return htmlPage(seoPageHtml(origin, nonce, path), nonce);
   }
   if (path === "/terms" && method === "GET") {
     const nonce = newNonce();
@@ -2882,6 +3017,9 @@ async function routeRequest(request, env = {}, ctx = null) {
       "- [Pricing](" + origin + "/#pricing): Store $29/month ($290/year), Agency $79/month for 5 stores ($790/year). Free plugin and grader. Paid plans are in founding-pilot stage.",
       "- [Sample evidence pack](" + origin + "/evidence/sample)",
       "- [Terms](" + origin + "/terms) · [Privacy](" + origin + "/privacy) · [Refunds](" + origin + "/refunds)",
+      "- [EAA checker guide](" + origin + "/eaa-checker): what a technical EAA baseline check can and cannot establish.",
+      "- [WooCommerce accessibility guide](" + origin + "/woocommerce-accessibility): catalog alt-text failure classes, checkout labels, manual checks.",
+      "- [Accessibility statement generator guide](" + origin + "/accessibility-statement-generator): honest statement structure from actual findings.",
       "- [FAQ](" + origin + "/#faq)",
       "",
       "## API",
@@ -2899,7 +3037,9 @@ async function routeRequest(request, env = {}, ctx = null) {
   }
   if (path === "/sitemap.xml" && method === "GET") {
     const today = new Date().toISOString().slice(0, 10);
-    const pages = ["/", "/terms", "/privacy", "/refunds", "/evidence/sample"];
+    const pages = ["/", "/eaa-checker", "/woocommerce-accessibility",
+      "/accessibility-statement-generator", "/terms", "/privacy",
+      "/refunds", "/evidence/sample"];
     return text('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
       pages.map((p) => "  <url><loc>" + origin + p + "</loc><lastmod>" + today + "</lastmod></url>").join("\n") +
       "\n</urlset>\n", "application/xml; charset=utf-8");

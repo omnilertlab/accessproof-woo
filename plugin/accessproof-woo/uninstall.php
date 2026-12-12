@@ -23,14 +23,14 @@ delete_transient( 'accessproof_woo_site_status' );
 
 if ( is_multisite() ) {
 	// number => 0: no 100-site default cap, so large networks clean up fully.
-	$accessproof_site_ids = get_sites(
+	$accessproof_woo_site_ids = get_sites(
 		array(
 			'fields' => 'ids',
 			'number' => 0,
 		)
 	);
-	foreach ( $accessproof_site_ids as $accessproof_site_id ) {
-		switch_to_blog( (int) $accessproof_site_id );
+	foreach ( $accessproof_woo_site_ids as $accessproof_woo_site_id ) {
+		switch_to_blog( (int) $accessproof_woo_site_id );
 		delete_option( 'accessproof_woo_settings' );
 		delete_option( 'accessproof_woo_license' );
 		delete_transient( 'accessproof_woo_audit_cache' );

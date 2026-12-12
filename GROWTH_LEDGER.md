@@ -23,3 +23,29 @@
 - Plugin hardened: capabilities, transient cache, honest pilot copy, Tested up to 7.2. Real install proven via WP Playground: WP 7.2 + WooCommerce, activation ok.
 - Still blocked: POLAR_ACCESS_TOKEN + TELEGRAM_BOT_TOKEN Worker secrets (Yuto paste) — checkout stays pulled until re-review + secrets.
 - 2026-12-12 round 2: Worker v1.2.0 live (46/46 tests) — linear stripNoise, D1 rate counters, license re-validation + deactivation on cancel/revoke/refund, drift status endpoint (header auth), claims trimmed, og.svg, HEAD. Plugin: evidence link stored/shown admin-only, no rotate-on-validate, scan-now UI, drift notice, per-reason license copy. Weekly rescan cron armed Mon ~06:42 UTC. Checkout still pulled pending secrets + $0 E2E.
+
+## 2026-12-12 — Revenue loop 05:28 PST: SEO grader pages shipped (Worker v1.3.0)
+- Telemetry (live): /health ok v1.2.0→1.3.0; Polar orders/subs: 0 AccessProof
+  orders, revenue $0 (8 org orders all $0 other products); WP.org API:
+  "Plugin not found" (not listed yet, installs 0).
+- Bottleneck #1: Traffic — landing was the only indexable surface; the 3
+  LAUNCH_PLAN §5 SEO pages all returned 404, so search/AEO intent
+  (EAA checker, WooCommerce accessibility, statement generator) had
+  nowhere to land. Checkout remains pulled (secrets + $0 E2E gate).
+- Hypothesis: answer-first guide pages with a working grader entry form
+  convert search intent into grader runs → plugin installs, at $0 and
+  zero email, while WP.org review/submission is pending.
+- Shipment (Impact 8/10): /eaa-checker, /woocommerce-accessibility,
+  /accessibility-statement-generator — FAQPage+WebPage JSON-LD, canonical/
+  OG, grader entry form (GET /?url=…#grader, never auto-scans), footer
+  internal links, sitemap + llms.txt updated, HEAD supported. Claim-safe:
+  no compliant/violates/certified, no checkout links (test-asserted).
+- Verified: 47/47 node tests (was 46); deployed via worker/deploy.py;
+  live curl 200 on all 3 pages (16.4–17.0 KB), /health {"version":"1.3.0"},
+  sitemap lists 8 URLs, grader scan example.com score 28.
+- Metric delta: indexable pages 5→8; revenue/installs unchanged ($0/0).
+- Next: WP.org submission pack (screenshots from demo store) — needs
+  Yuto's local Chrome for WP.org account; then directory listings.
+  Blocked (unchanged): POLAR_ACCESS_TOKEN + TELEGRAM_BOT_TOKEN Worker
+  secrets (Yuto paste, CF dashboard → accessproof → Settings → Variables).
+- 2026-12-12 seeded proof: WP Playground WP7.2+Woo, 9 products/12 images audit exact match all categories; statement detection before/after correct; 5 real screenshots in plugin/assets-wporg/; Plugin Check static 31 checks: 6 errors+3 warnings found and fixed same day (escaping, placeholder order, textdomain, uninstall prefixes); runtime checks unrun (Playground SQLite limit).
