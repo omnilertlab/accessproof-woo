@@ -13,6 +13,16 @@
 		});
 	}
 
+	// Destructive-action confirmation (e.g. rotating the evidence-pack
+	// link, which invalidates the old link everywhere it was shared).
+	document.querySelectorAll('[data-apw-confirm]').forEach(function (button) {
+		button.addEventListener('click', function (event) {
+			if (!window.confirm(button.getAttribute('data-apw-confirm'))) {
+				event.preventDefault();
+			}
+		});
+	});
+
 	var bulk = document.querySelector('.apw-bulk-approve');
 	if (bulk) {
 		bulk.addEventListener('click', function (event) {

@@ -67,3 +67,4 @@
 	color: #4a3d00;
 }
 .apw-wrap .apw-refresh-form { margin: 8px 0 16px; }
+.apw-wrap #apw-evidence-url { max-width: 760px; font-variant-numeric: tabular-nums; }

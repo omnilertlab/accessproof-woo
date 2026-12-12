@@ -34,16 +34,23 @@ define( 'ACCESSPROOF_WOO_OPTION', 'accessproof_woo_settings' );
 define( 'ACCESSPROOF_WOO_LICENSE_OPTION', 'accessproof_woo_license' );
 define( 'ACCESSPROOF_WOO_VALIDATE_URL', 'https://accessproof.omnilert.tech/api/license/validate' );
 define( 'ACCESSPROOF_WOO_REGISTER_URL', 'https://accessproof.omnilert.tech/api/site/register' );
+define( 'ACCESSPROOF_WOO_SCAN_NOW_URL', 'https://accessproof.omnilert.tech/api/site/scan-now' );
+define( 'ACCESSPROOF_WOO_STATUS_URL', 'https://accessproof.omnilert.tech/api/site/status' );
 define( 'ACCESSPROOF_WOO_AUDIT_TRANSIENT', 'accessproof_woo_audit_cache' );
 define( 'ACCESSPROOF_WOO_STATEMENT_TRANSIENT', 'accessproof_woo_statement_cache' );
+define( 'ACCESSPROOF_WOO_STATUS_TRANSIENT', 'accessproof_woo_site_status' );
 define( 'ACCESSPROOF_WOO_HOME_URL', 'https://accessproof.omnilert.tech' );
 
 /**
  * Main plugin class. All checks run locally against WordPress and
  * WooCommerce APIs. The only outbound requests this plugin ever makes
- * are license validation and (after a valid license) site registration,
- * and only when an administrator enters a key or presses "Validate now"
- * for the optional paid founding-pilot monitoring service.
+ * are for the optional paid founding-pilot monitoring service: license
+ * validation and (after a valid license, only when this site is not
+ * already registered) site registration when an administrator enters a
+ * key or presses "Validate now", an on-demand scan when an
+ * administrator presses "Run scan now", an explicit evidence-link
+ * rotation, and a site-status check (cached 6 hours) for drift notices
+ * once a site is registered. See readme "External Services".
  */
 final class AccessProof_Woo {
 
@@ -74,6 +81,9 @@ final class AccessProof_Woo {
 		add_action( 'admin_post_accessproof_approve_alts', array( __CLASS__, 'handle_approve_alts' ) );
 		add_action( 'admin_post_accessproof_save_settings', array( __CLASS__, 'handle_save_settings' ) );
 		add_action( 'admin_post_accessproof_validate_license', array( __CLASS__, 'handle_validate_license' ) );
+		add_action( 'admin_post_accessproof_rotate_evidence', array( __CLASS__, 'handle_rotate_evidence' ) );
+		add_action( 'admin_post_accessproof_scan_now', array( __CLASS__, 'handle_scan_now' ) );
+		add_action( 'admin_notices', array( __CLASS__, 'drift_admin_notice' ) );
 		add_action( 'admin_post_accessproof_create_statement', array( __CLASS__, 'handle_create_statement' ) );
 		add_filter(
 			'plugin_action_links_' . plugin_basename( ACCESSPROOF_WOO_FILE ),
@@ -299,6 +309,7 @@ final class AccessProof_Woo {
 					'contexts'      => array(),
 					'context_count' => 0,
 					'product_ids'   => array(),
+					'product_count' => 0,
 					'issues'        => array(),
 					'priority'      => 0,
 					'suggestion'    => '',
@@ -306,10 +317,26 @@ final class AccessProof_Woo {
 			}
 			$images[ $attachment_id ]['context_count']++;
 			if ( ! empty( $context['product_id'] ) ) {
-				$images[ $attachment_id ]['product_ids'][ (int) $context['product_id'] ] = true;
+				$pid = (int) $context['product_id'];
+				if ( ! isset( $images[ $attachment_id ]['product_ids'][ $pid ] ) ) {
+					// Exact distinct-product count, but only a bounded
+					// sample of IDs is retained: one image shared by
+					// thousands of products must not bloat the row or
+					// the transient. product_count stays exact; once
+					// the sample is full we can no longer tell a repeat
+					// of an unsampled product from a new one, so the
+					// count is then a lower bound and is labelled as
+					// such wherever it is shown (see shared_warning()).
+					if ( count( $images[ $attachment_id ]['product_ids'] ) < 10 ) {
+						$images[ $attachment_id ]['product_ids'][ $pid ] = true;
+						$images[ $attachment_id ]['product_count']++;
+					} else {
+						$images[ $attachment_id ]['product_count_capped'] = true;
+					}
+				}
 			}
 			// Cap stored contexts so a widely shared image cannot bloat
-			// memory/the transient; context_count/product_ids stay exact.
+			// memory/the transient; context_count stays exact.
 			if ( count( $images[ $attachment_id ]['contexts'] ) < 10 ) {
 				$images[ $attachment_id ]['contexts'][] = $context;
 			}
@@ -539,6 +566,13 @@ final class AccessProof_Woo {
 				return strcasecmp( $title_a, $title_b );
 			}
 		);
+		// Materialisation note: issue rows are built in memory, then
+		// paginated 50/page at render. Peak size is bounded by the
+		// 5,000-product / 5,000-variation scan caps, the 10-context and
+		// 10-product-ID per-row caps, and the 6h transient (which bounds
+		// how often this runs, not peak memory). Release the full image
+		// map and duplicate-alt groups before caching the rows.
+		unset( $images, $alt_groups );
 
 		self::$audit_cache = array(
 			'counts'                 => $counts,
@@ -742,55 +776,84 @@ final class AccessProof_Woo {
 	/**
 	 * Look for an accessibility statement in published pages, navigation
 	 * menus (including footer locations), FSE template parts and
-	 * text/block widgets. Pages are found with a targeted title/slug/
-	 * content query plus common statement slugs, so stores with far
-	 * more than 200 pages are covered (evidence capped at 50 rows).
+	 * text/block widgets.
+	 *
+	 * Evidence is tiered to avoid false positives: a page, menu item or
+	 * widget that merely mentions "accessibility" (a blog-style
+	 * "Accessibility tips" page, a menu link to /accessibility-guide)
+	 * is a *possible* reference, not a detected statement. "Detected"
+	 * requires a strong match: a known statement slug, a title/label
+	 * naming an accessibility statement/policy, a link to a statement
+	 * slug, or an accessibility-titled page whose content names the
+	 * statement. Possible matches are returned separately and shown to
+	 * the merchant as "check this", never counted as detected.
+	 *
+	 * Pages are found with a targeted title/slug query plus common
+	 * statement slugs, so stores with far more than 200 pages are
+	 * covered without a LIKE scan over every page's post_content (the
+	 * content of candidate pages only is inspected). A statement page
+	 * with an unrelated title and slug is therefore missed unless a
+	 * menu/widget links to it — that limit is shown to the merchant.
 	 * Detection terms are English only ("accessibility" /
 	 * "accessibility statement"): a statement published only under a
 	 * non-English title/slug (e.g. Barrierefreiheit, accessibilité)
 	 * will be missed, and that limit is shown to the merchant.
-	 * "Not detected" means not found in those places — a statement could
-	 * still exist in a theme template, PDF or external page, which this
-	 * check cannot see. That limitation is shown to the merchant.
+	 * "Not detected" means no strong match in those places — a
+	 * statement could still exist in a theme template, PDF or external
+	 * page, which this check cannot see.
 	 * Results are transient-cached for 6 hours (see invalidate_caches).
+	 *
+	 * @return array{detected:bool,evidence:array,possible:array}
+	 *               evidence = strong matches, possible = weak mentions.
 	 */
 	public static function check_statement() {
 		if ( null !== self::$statement_cache ) {
 			return self::$statement_cache;
 		}
 		$cached = get_transient( ACCESSPROOF_WOO_STATEMENT_TRANSIENT );
-		if ( is_array( $cached ) && isset( $cached['detected'], $cached['evidence'] ) ) {
+		if ( is_array( $cached ) && isset( $cached['detected'], $cached['evidence'], $cached['possible'] ) ) {
 			self::$statement_cache = $cached;
 			return self::$statement_cache;
 		}
 		$evidence = array();
+		$possible = array();
 		$seen     = array();
+		$known_slugs = array( 'accessibility', 'accessibility-statement', 'accessibility-policy', 'accessibility-information', 'statement-of-accessibility' );
 
-		// Published pages via targeted query (not "first 200 pages"):
-		// title/slug mentioning accessibility, slug mentioning a
-		// statement, or content mentioning an accessibility statement.
+		// Strong title/label: names a statement/policy, or is exactly
+		// "Accessibility". Anything else mentioning accessibility is weak.
+		$strong_label = static function ( $label ) {
+			$norm = self::normalize( $label );
+			return 'accessibility' === $norm
+				|| false !== strpos( $norm, 'accessibility statement' )
+				|| false !== strpos( $norm, 'statement of accessibility' )
+				|| false !== strpos( $norm, 'accessibility policy' );
+		};
+		// Strong URL: path ends in a known statement slug.
+		$strong_url = static function ( $url ) use ( $known_slugs ) {
+			$path = (string) wp_parse_url( (string) $url, PHP_URL_PATH );
+			$slug = basename( untrailingslashit( $path ) );
+			return in_array( strtolower( $slug ), $known_slugs, true );
+		};
+
+		// Published pages via targeted title/slug query (not "first 200
+		// pages", and no post_content LIKE over the whole posts table).
 		global $wpdb;
 		$like_accessibility = '%' . $wpdb->esc_like( 'accessibility' ) . '%';
-		$like_statement     = '%' . $wpdb->esc_like( 'accessibility statement' ) . '%';
-		$like_statement_slug = '%' . $wpdb->esc_like( 'accessibility-statement' ) . '%';
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- targeted lookup; no WP_Query equivalent for title/slug/content LIKE.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- targeted lookup; no WP_Query equivalent for title/slug LIKE.
 		$page_ids = $wpdb->get_col(
 			$wpdb->prepare(
 				"SELECT ID FROM {$wpdb->posts}
 				WHERE post_type = 'page' AND post_status = 'publish'
-				AND ( post_title LIKE %s OR post_name LIKE %s OR post_name LIKE %s
-					OR post_content LIKE %s OR post_content LIKE %s )
+				AND ( post_title LIKE %s OR post_name LIKE %s )
 				ORDER BY ID ASC LIMIT 50",
 				$like_accessibility,
-				$like_accessibility,
-				$like_statement_slug,
-				$like_statement,
-				$like_statement_slug
+				$like_accessibility
 			)
 		);
 		$page_ids = is_array( $page_ids ) ? array_map( 'intval', $page_ids ) : array();
-		// Common statement slugs, in case titles/content use other words.
-		foreach ( array( 'accessibility', 'accessibility-statement', 'accessibility-policy', 'accessibility-information', 'statement-of-accessibility' ) as $slug ) {
+		// Common statement slugs, in case titles use other words.
+		foreach ( $known_slugs as $slug ) {
 			$page = get_page_by_path( $slug, OBJECT, 'page' );
 			if ( $page && 'publish' === $page->post_status ) {
 				$page_ids[] = (int) $page->ID;
@@ -801,21 +864,36 @@ final class AccessProof_Woo {
 			_prime_post_caches( $page_ids, false, false );
 		}
 		foreach ( $page_ids as $page_id ) {
+			if ( isset( $seen[ 'page:' . $page_id ] ) ) {
+				continue;
+			}
 			$title   = get_the_title( $page_id );
 			$slug    = (string) get_post_field( 'post_name', $page_id );
 			$content = (string) get_post_field( 'post_content', $page_id );
-			$hit     = false !== stripos( $title, 'accessibility' )
-				|| false !== stripos( $slug, 'accessibility' )
-				|| false !== stripos( $content, 'accessibility statement' )
-				|| false !== stripos( $content, 'accessibility-statement' );
-			if ( $hit && ! isset( $seen[ 'page:' . $page_id ] ) ) {
-				$seen[ 'page:' . $page_id ] = true;
-				$evidence[] = array(
-					'source' => __( 'Published page', 'accessproof-woo' ),
-					'label'  => $title,
-					'url'    => get_permalink( $page_id ),
-					'edit'   => get_edit_post_link( $page_id, 'raw' ),
-				);
+			$mentions = false !== stripos( $title, 'accessibility' )
+				|| false !== stripos( $slug, 'accessibility' );
+			$content_names_statement = false !== stripos( $content, 'accessibility statement' )
+				|| false !== stripos( $content, 'accessibility-statement' )
+				|| false !== stripos( $content, 'statement of accessibility' );
+			$strong = in_array( strtolower( $slug ), $known_slugs, true )
+				|| $strong_label( $title )
+				|| $strong_label( str_replace( '-', ' ', $slug ) )
+				|| ( $mentions && $content_names_statement );
+			if ( ! $strong && ! $mentions ) {
+				continue;
+			}
+			$seen[ 'page:' . $page_id ] = true;
+			$item = array(
+				'source'   => __( 'Published page', 'accessproof-woo' ),
+				'label'    => $title,
+				'url'      => get_permalink( $page_id ),
+				'edit'     => get_edit_post_link( $page_id, 'raw' ),
+				'strength' => $strong ? 'strong' : 'possible',
+			);
+			if ( $strong ) {
+				$evidence[] = $item;
+			} else {
+				$possible[] = $item;
 			}
 		}
 
@@ -839,39 +917,67 @@ final class AccessProof_Woo {
 				foreach ( $items as $item ) {
 					$title = isset( $item->title ) ? (string) $item->title : '';
 					$url   = isset( $item->url ) ? (string) $item->url : '';
-					if ( false !== stripos( $title, 'accessibility' ) || false !== stripos( $url, 'accessibility' ) ) {
-						$evidence[] = array(
-							'source' => in_array( (int) $menu->term_id, $footer_menu_ids, true )
-								? __( 'Footer menu link', 'accessproof-woo' )
-								: __( 'Menu link', 'accessproof-woo' ),
-							'label'  => '' !== $title ? $title : $url,
-							'url'    => $url,
-							'edit'   => admin_url( 'nav-menus.php?action=edit&menu=' . (int) $menu->term_id ),
-						);
+					$mentions = false !== stripos( $title, 'accessibility' )
+						|| false !== stripos( $url, 'accessibility' );
+					if ( ! $mentions ) {
+						continue;
+					}
+					$strong = $strong_label( $title ) || $strong_url( $url );
+					$entry  = array(
+						'source'   => in_array( (int) $menu->term_id, $footer_menu_ids, true )
+							? __( 'Footer menu link', 'accessproof-woo' )
+							: __( 'Menu link', 'accessproof-woo' ),
+						'label'    => '' !== $title ? $title : $url,
+						'url'      => $url,
+						'edit'     => admin_url( 'nav-menus.php?action=edit&menu=' . (int) $menu->term_id ),
+						'strength' => $strong ? 'strong' : 'possible',
+					);
+					if ( $strong ) {
+						$evidence[] = $entry;
+					} else {
+						$possible[] = $entry;
 					}
 				}
 			}
 		}
 
-		// Text / block / custom-HTML widgets (often where footer links live).
+		// Text / block / custom-HTML widgets (often where footer links
+		// live). A link to a statement slug is strong; the phrase alone
+		// is only a possible reference.
 		foreach ( array( 'widget_block', 'widget_text', 'widget_custom_html' ) as $option ) {
 			$value = get_option( $option );
 			if ( empty( $value ) ) {
 				continue;
 			}
 			$flat = is_string( $value ) ? $value : (string) wp_json_encode( $value );
-			if ( false !== stripos( $flat, 'accessibility statement' ) || false !== stripos( $flat, 'accessibility-statement' ) ) {
-				$evidence[] = array(
-					'source' => __( 'Widget content', 'accessproof-woo' ),
-					'label'  => __( 'Accessibility statement mentioned in a widget', 'accessproof-woo' ),
-					'url'    => '',
-					'edit'   => admin_url( 'widgets.php' ),
-				);
-				break;
+			$links_statement = (bool) preg_match( '#href\s*=\s*["\'][^"\']*/(?:accessibility|accessibility-statement|accessibility-policy|accessibility-information|statement-of-accessibility)/?["\'?#]#i', $flat );
+			$mentions_phrase = false !== stripos( $flat, 'accessibility statement' )
+				|| false !== stripos( $flat, 'accessibility-statement' );
+			if ( ! $links_statement && ! $mentions_phrase ) {
+				continue;
 			}
+			$entry = array(
+				'source'   => __( 'Widget content', 'accessproof-woo' ),
+				'label'    => $links_statement
+					? __( 'Link to an accessibility statement slug in a widget', 'accessproof-woo' )
+					: __( 'Accessibility statement mentioned in a widget', 'accessproof-woo' ),
+				'url'      => '',
+				'edit'     => admin_url( 'widgets.php' ),
+				'strength' => $links_statement ? 'strong' : 'possible',
+			);
+			if ( $links_statement ) {
+				$evidence[] = $entry;
+			} else {
+				$possible[] = $entry;
+			}
+			break;
 		}
 
 		// FSE template parts (footer/header parts often hold the link).
+		// Template parts are a small post type, so the content LIKE here
+		// is bounded; strength still requires an actual statement link.
+		$like_statement      = '%' . $wpdb->esc_like( 'accessibility statement' ) . '%';
+		$like_statement_slug = '%' . $wpdb->esc_like( 'accessibility-statement' ) . '%';
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- targeted lookup as above.
 		$part_ids = $wpdb->get_col(
 			$wpdb->prepare(
@@ -884,17 +990,35 @@ final class AccessProof_Woo {
 			)
 		);
 		if ( is_array( $part_ids ) && ! empty( $part_ids ) ) {
-			$evidence[] = array(
-				'source' => __( 'Template part (footer/header)', 'accessproof-woo' ),
-				'label'  => __( 'Accessibility statement mentioned in a template part', 'accessproof-woo' ),
-				'url'    => '',
-				'edit'   => admin_url( 'site-editor.php' ),
+			$links_statement = false;
+			foreach ( $part_ids as $part_id ) {
+				$part_content = (string) get_post_field( 'post_content', (int) $part_id );
+				if ( preg_match( '#href\s*=\s*["\'][^"\']*/(?:accessibility|accessibility-statement|accessibility-policy|accessibility-information|statement-of-accessibility)/?["\'?#]#i', $part_content )
+					|| ( false !== stripos( $part_content, '"url":"' ) && false !== stripos( $part_content, 'accessibility-statement' ) ) ) {
+					$links_statement = true;
+					break;
+				}
+			}
+			$entry = array(
+				'source'   => __( 'Template part (footer/header)', 'accessproof-woo' ),
+				'label'    => $links_statement
+					? __( 'Link to an accessibility statement slug in a template part', 'accessproof-woo' )
+					: __( 'Accessibility statement mentioned in a template part', 'accessproof-woo' ),
+				'url'      => '',
+				'edit'     => admin_url( 'site-editor.php' ),
+				'strength' => $links_statement ? 'strong' : 'possible',
 			);
+			if ( $links_statement ) {
+				$evidence[] = $entry;
+			} else {
+				$possible[] = $entry;
+			}
 		}
 
 		self::$statement_cache = array(
 			'detected' => ! empty( $evidence ),
 			'evidence' => $evidence,
+			'possible' => $possible,
 		);
 		set_transient( ACCESSPROOF_WOO_STATEMENT_TRANSIENT, self::$statement_cache, 6 * HOUR_IN_SECONDS );
 		return self::$statement_cache;
@@ -1249,12 +1373,159 @@ final class AccessProof_Woo {
 	 * License validation (optional paid external service)
 	 * ----------------------------------------------------------------- */
 
+	/** Stored license/registration state (never the key itself). */
+	private static function license_state() {
+		$state = get_option( ACCESSPROOF_WOO_LICENSE_OPTION, array() );
+		return is_array( $state ) ? $state : array();
+	}
+
+	/** Merge a patch into the stored license state. */
+	private static function save_license_state( $patch ) {
+		$state = array_merge( self::license_state(), $patch );
+		update_option( ACCESSPROOF_WOO_LICENSE_OPTION, $state, false );
+		return $state;
+	}
+
+	/**
+	 * Identity of a site URL for registration comparisons. The www and
+	 * apex forms of a host are the same store, as are http/https; the
+	 * path still distinguishes subdirectory installs.
+	 */
+	private static function site_identity( $url ) {
+		$host = strtolower( (string) wp_parse_url( (string) $url, PHP_URL_HOST ) );
+		if ( 0 === strpos( $host, 'www.' ) ) {
+			$host = substr( $host, 4 );
+		}
+		$path = '/' . trim( (string) wp_parse_url( (string) $url, PHP_URL_PATH ), '/' );
+		return $host . ( '/' === $path ? '' : $path );
+	}
+
+	/**
+	 * True only when this site is registered AND we hold its evidence
+	 * link. A legacy state registered before evidence links were stored
+	 * returns false, so the next "Validate now" registers once to
+	 * retrieve the link (the merchant never received the old one).
+	 */
+	private static function is_registered_for_current_site( $state = null ) {
+		if ( null === $state ) {
+			$state = self::license_state();
+		}
+		if ( empty( $state['registered'] ) || empty( $state['evidence_url'] ) ) {
+			return false;
+		}
+		$registered_site = ! empty( $state['registered_site_url'] )
+			? (string) $state['registered_site_url']
+			: home_url( '/' );
+		return self::site_identity( $registered_site ) === self::site_identity( home_url( '/' ) );
+	}
+
+	/**
+	 * Only ever store/show an evidence link on our own service origin,
+	 * so a compromised or spoofed response cannot plant a phishing
+	 * link in wp-admin.
+	 */
+	private static function trusted_evidence_url( $url ) {
+		$url  = trim( (string) $url );
+		$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
+		$path = (string) wp_parse_url( $url, PHP_URL_PATH );
+		if ( 'https' !== strtolower( (string) wp_parse_url( $url, PHP_URL_SCHEME ) )
+			|| 'accessproof.omnilert.tech' !== $host
+			|| 0 !== strpos( $path, '/evidence/' ) ) {
+			return '';
+		}
+		return esc_url_raw( $url );
+	}
+
+	/**
+	 * Merchant-facing explanation per license reason. Each reason gets
+	 * its own next step; none of them says "keep pressing Validate
+	 * now" for a state that retrying cannot change.
+	 */
+	private static function license_reason_message( $reason, $code = 0 ) {
+		switch ( $reason ) {
+			case 'activation_limit_reached':
+				return __( 'This license is already activated on the maximum number of stores (Store covers 1 store; Agency covers 5 stores), so this store was not added. Note that www.yourstore.com and yourstore.com count as the same store. Pressing “Validate now” again will not change this: either use the key on the store it was first activated on, upgrade to Agency for more stores, or email hi@omnilert.tech from your purchase email and we will move the activation. Free features are unaffected.', 'accessproof-woo' );
+			case 'unknown_benefit':
+				return __( 'Your key was found, but the plan attached to it is not one the AccessProof service recognises — this usually means the key belongs to a different product, or there is a plan-mapping problem on our side. Retrying will not fix it. Email hi@omnilert.tech from your purchase email (please do not send the full key) and we will sort it out. Free features are unaffected.', 'accessproof-woo' );
+			case 'storage_not_configured':
+			case 'storage_error':
+				return __( 'Your key could not be checked because the AccessProof service storage is not fully configured on our side yet. This does not mean your key is wrong, and there is no need to keep retrying — email hi@omnilert.tech if it persists, or try “Validate now” once later. Free features are unaffected.', 'accessproof-woo' );
+			case 'not_configured':
+			case 'not_yet_configured':
+			case 'service_not_configured':
+			case 'benefit_mapping_not_configured':
+				return __( 'Your key is saved, but the AccessProof license service is not fully configured yet (founding-pilot onboarding), so the key could not be checked. This does not mean your key is wrong, and repeated validation will not change it until onboarding is switched on for your store. Free features are unaffected; contact hi@omnilert.tech if you expected activation by now.', 'accessproof-woo' );
+			case 'expired':
+				return __( 'That license key has expired, so monitoring is not active for this store. Renew your subscription, then press “Validate now” once with the renewed key. Your existing evidence link, if you have one, stays readable. Free features are unaffected.', 'accessproof-woo' );
+			case 'revoked':
+				return __( 'That license key has been revoked, so monitoring is not active for this store. If you did not cancel or request a refund, email hi@omnilert.tech from your purchase email. Retrying validation will not reactivate a revoked key. Free features are unaffected.', 'accessproof-woo' );
+			case 'not_active':
+			case 'unknown_status':
+				return __( 'That license key is not currently active (for example, payment is pending or the subscription is paused), so monitoring is not active for this store. Check your subscription status with the payment provider; once it is active again, press “Validate now” once. Free features are unaffected.', 'accessproof-woo' );
+			case 'rate_limited':
+				return __( 'Too many validation attempts in a short period, so the service paused checks for this key. Wait about an hour, then press “Validate now” once. Your key is saved and free features are unaffected.', 'accessproof-woo' );
+			case 'unreachable':
+			case 'upstream_unreachable':
+			case 'upstream_error':
+				return __( 'The license service could not be reached, so your key has not been checked yet — this does not mean the key is wrong. Your key is saved; free features are unaffected. Try “Validate now” once later.', 'accessproof-woo' );
+			case 'evidence_url_missing':
+				return __( 'The service accepted the registration but did not return an evidence-pack link, so onboarding is not finished. Press “Validate now” once later to retry registration; if it persists, email hi@omnilert.tech. Free features are unaffected.', 'accessproof-woo' );
+			case 'invalid':
+			case 'not_found':
+			case 'missing_key':
+				return __( 'That license key was not recognised for this store. Check you pasted the whole key from your purchase email, with no extra spaces. If it still fails, email hi@omnilert.tech from your purchase email (please do not send the full key). Free features are unaffected.', 'accessproof-woo' );
+			default:
+				if ( 503 === (int) $code ) {
+					return self::license_reason_message( 'not_configured', $code );
+				}
+				if ( in_array( (int) $code, array( 401, 403, 404 ), true ) ) {
+					return self::license_reason_message( 'invalid', $code );
+				}
+				return __( 'The license service returned an unexpected response, so your key has not been checked yet — this does not mean the key is wrong. Your key is saved and free features are unaffected. Try “Validate now” once later; if it persists, email hi@omnilert.tech.', 'accessproof-woo' );
+		}
+	}
+
+	/** Map a service reason to the stored/displayed license status. */
+	private static function license_status_for_reason( $reason, $code = 0 ) {
+		$known = array(
+			'activation_limit_reached',
+			'unknown_benefit',
+			'storage_not_configured',
+			'storage_error',
+			'benefit_mapping_not_configured',
+			'expired',
+			'revoked',
+			'not_active',
+			'unknown_status',
+			'rate_limited',
+			'upstream_unreachable',
+			'upstream_error',
+		);
+		if ( in_array( $reason, $known, true ) ) {
+			return $reason;
+		}
+		if ( in_array( $reason, array( 'not_configured', 'not_yet_configured', 'service_not_configured' ), true ) || 503 === (int) $code ) {
+			return 'not_configured';
+		}
+		if ( in_array( $reason, array( 'invalid', 'not_found', 'missing_key' ), true )
+			|| in_array( (int) $code, array( 401, 403, 404 ), true ) ) {
+			return 'invalid';
+		}
+		return 'unreachable';
+	}
+
 	/**
 	 * Validate a license key against the AccessProof service.
 	 * Sends only the key and this site's home URL. Fails gracefully:
 	 * network problems never break wp-admin or the free features.
 	 *
-	 * @return array{status:string,message:string,plan:string}
+	 * Registration (which issues/rotates the evidence-pack link) runs
+	 * ONLY when this site is not already registered with a stored
+	 * evidence link — re-validating an already-registered site never
+	 * rotates a link the merchant may have shared. Rotation is the
+	 * separate, explicit "Rotate evidence link" action.
+	 *
+	 * @return array{status:string,message:string,plan:string,registered:bool,reason:string,evidence_url:string}
 	 */
 	public static function validate_license( $license_key ) {
 		$response = wp_remote_post(
@@ -1276,62 +1547,299 @@ final class AccessProof_Woo {
 
 		if ( is_wp_error( $response ) ) {
 			return array(
-				'status'  => 'unreachable',
-				'message' => __( 'The license service could not be reached, so your key has not been checked yet — this does not mean the key is wrong. Your key is saved; free features are unaffected. Try “Validate now” again later.', 'accessproof-woo' ),
-				'plan'    => '',
+				'status'       => 'unreachable',
+				'message'      => self::license_reason_message( 'unreachable' ),
+				'plan'         => '',
+				'registered'   => self::is_registered_for_current_site(),
+				'reason'       => 'unreachable',
+				'evidence_url' => '',
 			);
 		}
 
 		$code   = (int) wp_remote_retrieve_response_code( $response );
 		$body   = json_decode( (string) wp_remote_retrieve_body( $response ), true );
-		$reason = is_array( $body ) && isset( $body['reason'] ) ? sanitize_key( (string) $body['reason'] ) : '';
+		$reason = '';
+		if ( is_array( $body ) && isset( $body['reason'] ) ) {
+			$reason = sanitize_key( (string) $body['reason'] );
+		} elseif ( is_array( $body ) && isset( $body['error'] ) ) {
+			$reason = sanitize_key( (string) $body['error'] );
+		}
+		$plan = '';
+		if ( is_array( $body ) && isset( $body['plan'] ) ) {
+			$plan = sanitize_text_field( (string) $body['plan'] );
+		} elseif ( is_array( $body ) && isset( $body['tier'] ) && $body['tier'] ) {
+			$plan = sanitize_text_field( (string) $body['tier'] );
+		}
 
 		if ( 200 === $code && is_array( $body ) && ! empty( $body['valid'] ) ) {
-			$registered = self::register_site( $license_key );
+			$state = self::license_state();
+			if ( self::is_registered_for_current_site( $state ) ) {
+				// Already registered: do NOT re-register. Re-registering
+				// rotates the evidence token and would silently break
+				// any evidence link already shared.
+				return array(
+					'status'       => 'valid',
+					'message'      => __( 'License validated. This site is already registered for the AccessProof founding pilot, so your existing evidence-pack link is unchanged (see below). Use “Run scan now” for an on-demand scan, or “Rotate evidence link” only if you need to invalidate the current link.', 'accessproof-woo' ),
+					'plan'         => $plan,
+					'registered'   => true,
+					'reason'       => '',
+					'evidence_url' => self::trusted_evidence_url( isset( $state['evidence_url'] ) ? $state['evidence_url'] : '' ),
+				);
+			}
+			$registration = self::register_site( $license_key, false );
 			return array(
-				'status'     => 'valid',
-				'message'    => $registered
-					? __( 'License validated and this site is registered for the AccessProof founding pilot. Monitoring and evidence packs are being onboarded for founding-pilot stores; we will contact you to activate them. Free features keep working locally in the meantime.', 'accessproof-woo' )
-					: __( 'License validated. Site registration did not complete just now, so founding-pilot onboarding is not finished yet — press “Validate now” again later to retry registration. Free features are unaffected.', 'accessproof-woo' ),
-				'plan'       => isset( $body['plan'] ) ? sanitize_text_field( (string) $body['plan'] ) : ( isset( $body['tier'] ) ? sanitize_text_field( (string) $body['tier'] ) : '' ),
-				'registered' => $registered,
+				'status'       => 'valid',
+				'message'      => $registration['ok']
+					? __( 'License validated and this site is registered for the AccessProof founding pilot. Your dated evidence-pack link is saved below — keep it private, as anyone with the link can view the pack. Monitoring is being onboarded for founding-pilot stores; use “Run scan now” for an on-demand scan in the meantime.', 'accessproof-woo' )
+					: sprintf(
+						/* translators: %s: registration failure explanation. */
+						__( 'License validated, but site registration did not complete, so founding-pilot onboarding is not finished yet. %s', 'accessproof-woo' ),
+						$registration['message']
+					),
+				'plan'         => $plan,
+				'registered'   => ! empty( $registration['ok'] ),
+				'reason'       => $registration['ok'] ? '' : $registration['reason'],
+				'evidence_url' => $registration['evidence_url'],
 			);
 		}
-		// Service-side configuration problems are NOT an invalid key and
-		// must never be reported to a paying customer as one.
-		if ( in_array( $reason, array( 'not_configured', 'not_yet_configured', 'service_not_configured' ), true ) || 503 === $code ) {
-			return array(
-				'status'  => 'not_configured',
-				'message' => __( 'Your key is saved, but the AccessProof license service is not fully configured yet (founding-pilot onboarding), so the key could not be checked. This does not mean your key is wrong. Free features are unaffected; try “Validate now” again later or contact hi@omnilert.tech.', 'accessproof-woo' ),
-				'plan'    => '',
-			);
-		}
-		if ( in_array( $reason, array( 'invalid', 'not_found', 'expired', 'not_active', 'revoked' ), true )
-			|| in_array( $code, array( 401, 403, 404 ), true ) ) {
-			return array(
-				'status'  => 'invalid',
-				'message' => __( 'That license key was not recognised for this store. Check the key, or the store URL on your subscription. Free features are unaffected.', 'accessproof-woo' ),
-				'plan'    => '',
-			);
-		}
+
+		$status = self::license_status_for_reason( $reason, $code );
 		return array(
-			'status'  => 'unreachable',
-			'message' => __( 'The license service returned an unexpected response, so your key has not been checked yet — this does not mean the key is wrong. Your key is saved; free features are unaffected.', 'accessproof-woo' ),
-			'plan'    => '',
+			'status'       => $status,
+			'message'      => self::license_reason_message( '' !== $reason ? $reason : $status, $code ),
+			'plan'         => $plan,
+			'registered'   => self::is_registered_for_current_site(),
+			'reason'       => '' !== $reason ? $reason : $status,
+			'evidence_url' => '',
 		);
 	}
 
 	/**
 	 * Register this site for founding-pilot monitoring after a valid
-	 * license. Sends only the license key and home URL. Failure is
-	 * graceful: validation still counts, registration retries on the
-	 * next "Validate now".
+	 * license, and store the evidence-pack link it returns.
+	 *
+	 * The evidence token is issued (rotated) by the service on every
+	 * registration, so this must only run when the site is not already
+	 * registered for the current site URL, or when an administrator
+	 * explicitly rotates the link ($force_rotate). Sends the license
+	 * key, home URL and the site admin email (so drift alerts and
+	 * onboarding can reach the merchant).
+	 *
+	 * @return array{ok:bool,evidence_url:string,reason:string,message:string,already:bool,rotated:bool}
 	 */
-	private static function register_site( $license_key ) {
-		$response = wp_remote_post(
+	private static function register_site( $license_key, $force_rotate = false ) {
+		$state = self::license_state();
+		if ( ! $force_rotate && self::is_registered_for_current_site( $state ) ) {
+			return array(
+				'ok'           => true,
+				'evidence_url' => self::trusted_evidence_url( $state['evidence_url'] ),
+				'reason'       => '',
+				'message'      => '',
+				'already'      => true,
+				'rotated'      => false,
+			);
+		}
+
+		$admin_email = sanitize_email( (string) get_option( 'admin_email' ) );
+		$response    = wp_remote_post(
 			ACCESSPROOF_WOO_REGISTER_URL,
 			array(
-				'timeout'   => 10,
+				'timeout'   => 15,
+				'sslverify' => true,
+				'headers'   => array( 'Content-Type' => 'application/json' ),
+				'body'      => wp_json_encode(
+					array(
+						'license_key' => $license_key,
+						'site_url'    => home_url( '/' ),
+						'admin_email' => $admin_email,
+						'plugin'      => 'accessproof-woo',
+						'version'     => ACCESSPROOF_WOO_VERSION,
+					)
+				),
+			)
+		);
+		if ( is_wp_error( $response ) ) {
+			return array(
+				'ok'           => false,
+				'evidence_url' => '',
+				'reason'       => 'unreachable',
+				'message'      => self::license_reason_message( 'unreachable' ),
+				'already'      => false,
+				'rotated'      => false,
+			);
+		}
+
+		$code         = (int) wp_remote_retrieve_response_code( $response );
+		$body         = json_decode( (string) wp_remote_retrieve_body( $response ), true );
+		$evidence_url = is_array( $body ) && isset( $body['evidence_url'] )
+			? self::trusted_evidence_url( (string) $body['evidence_url'] )
+			: '';
+
+		if ( $code >= 200 && $code < 300 && '' !== $evidence_url ) {
+			$had_previous = ! empty( $state['evidence_url'] );
+			$patch        = array(
+				'registered'           => true,
+				'registered_site_url'  => is_array( $body ) && isset( $body['site_url'] )
+					? esc_url_raw( (string) $body['site_url'] )
+					: home_url( '/' ),
+				'evidence_url'         => $evidence_url,
+				'evidence_token_state' => 'active',
+				'evidence_registered_at' => ! empty( $state['evidence_registered_at'] )
+					? (int) $state['evidence_registered_at']
+					: time(),
+			);
+			if ( $force_rotate || $had_previous ) {
+				$patch['evidence_rotated_at'] = time();
+			}
+			if ( is_array( $body ) && isset( $body['tier'] ) && $body['tier'] ) {
+				$patch['plan'] = sanitize_text_field( (string) $body['tier'] );
+			}
+			if ( is_array( $body ) && isset( $body['sites_allowed'] ) ) {
+				$patch['sites_allowed'] = absint( $body['sites_allowed'] );
+			}
+			self::save_license_state( $patch );
+			delete_transient( ACCESSPROOF_WOO_STATUS_TRANSIENT );
+			return array(
+				'ok'           => true,
+				'evidence_url' => $evidence_url,
+				'reason'       => '',
+				'message'      => '',
+				'already'      => false,
+				'rotated'      => (bool) $force_rotate,
+			);
+		}
+
+		$reason = '';
+		if ( is_array( $body ) && isset( $body['error'] ) ) {
+			$reason = sanitize_key( (string) $body['error'] );
+		} elseif ( is_array( $body ) && isset( $body['reason'] ) ) {
+			$reason = sanitize_key( (string) $body['reason'] );
+		}
+		if ( $code >= 200 && $code < 300 && '' === $reason ) {
+			$reason = 'evidence_url_missing';
+		}
+		// Failure preserves any previously stored evidence link: the old
+		// token is only invalidated by a successful re-registration.
+		return array(
+			'ok'           => false,
+			'evidence_url' => '',
+			'reason'       => '' !== $reason ? $reason : 'unreachable',
+			'message'      => self::license_reason_message( '' !== $reason ? $reason : 'unreachable', $code ),
+			'already'      => false,
+			'rotated'      => false,
+		);
+	}
+
+	private static function license_notice_code( $result ) {
+		if ( 'valid' === $result['status'] && empty( $result['registered'] ) ) {
+			return 'license_valid_unregistered';
+		}
+		return 'license_' . $result['status'];
+	}
+
+	private static function store_license_result( $result ) {
+		$patch = array(
+			'status'     => $result['status'],
+			'reason'     => isset( $result['reason'] ) ? $result['reason'] : '',
+			'message'    => isset( $result['message'] ) ? $result['message'] : '',
+			'checked_at' => time(),
+		);
+		if ( ! empty( $result['plan'] ) ) {
+			$patch['plan'] = $result['plan'];
+		}
+		if ( isset( $result['registered'] ) ) {
+			$patch['registered'] = ! empty( $result['registered'] );
+		}
+		// Evidence-link fields are owned by register_site(); merging here
+		// preserves them across validations that do not re-register.
+		self::save_license_state( $patch );
+		delete_transient( ACCESSPROOF_WOO_STATUS_TRANSIENT );
+	}
+
+	/**
+	 * Normalise a drift payload from scan-now / site-status responses.
+	 * Tolerates the shapes the service returns today
+	 * ({drift:{previous_score,score_delta,regressions,alert}}) and
+	 * flatter variants, so a service-side field rename degrades to
+	 * "no notice" rather than a broken admin screen.
+	 *
+	 * @return array|null {alert,score,previous_score,score_delta,regressions}
+	 */
+	private static function normalize_drift( $body ) {
+		if ( ! is_array( $body ) ) {
+			return null;
+		}
+		$drift = null;
+		foreach ( array( 'drift', 'drift_alert', 'alert' ) as $key ) {
+			if ( isset( $body[ $key ] ) && is_array( $body[ $key ] ) ) {
+				$drift = $body[ $key ];
+				break;
+			}
+		}
+		if ( null === $drift && isset( $body['latest'] ) && is_array( $body['latest'] )
+			&& isset( $body['latest']['drift'] ) && is_array( $body['latest']['drift'] ) ) {
+			$drift = $body['latest']['drift'];
+		}
+		$score = null;
+		foreach ( array( 'score', 'latest_score', 'current_score' ) as $key ) {
+			if ( isset( $body[ $key ] ) && is_numeric( $body[ $key ] ) ) {
+				$score = (int) $body[ $key ];
+				break;
+			}
+		}
+		if ( null === $drift ) {
+			if ( isset( $body['drift_alert'] ) && true === $body['drift_alert'] ) {
+				return array(
+					'alert'          => true,
+					'score'          => $score,
+					'previous_score' => null,
+					'score_delta'    => null,
+					'regressions'    => array(),
+				);
+			}
+			return null;
+		}
+		if ( null === $score && isset( $drift['score'] ) && is_numeric( $drift['score'] ) ) {
+			$score = (int) $drift['score'];
+		}
+		if ( null === $score && isset( $drift['current_score'] ) && is_numeric( $drift['current_score'] ) ) {
+			$score = (int) $drift['current_score'];
+		}
+		$previous = isset( $drift['previous_score'] ) && is_numeric( $drift['previous_score'] )
+			? (int) $drift['previous_score'] : null;
+		$delta    = isset( $drift['score_delta'] ) && is_numeric( $drift['score_delta'] )
+			? (int) $drift['score_delta']
+			: ( null !== $score && null !== $previous ? $score - $previous : null );
+		$regressions = array();
+		if ( isset( $drift['regressions'] ) && is_array( $drift['regressions'] ) ) {
+			foreach ( array_slice( $drift['regressions'], 0, 5 ) as $regression ) {
+				$regressions[] = sanitize_text_field( (string) $regression );
+			}
+		}
+		$alert = ! empty( $drift['alert'] )
+			|| ( null !== $delta && $delta <= -10 )
+			|| ! empty( $regressions );
+		return array(
+			'alert'          => $alert,
+			'score'          => $score,
+			'previous_score' => $previous,
+			'score_delta'    => $delta,
+			'regressions'    => $regressions,
+		);
+	}
+
+	/**
+	 * On-demand scan via the service (POST /api/site/scan-now with the
+	 * license key and site URL). Stores the score/drift summary for
+	 * display; the full dated findings live in the evidence pack.
+	 *
+	 * @return array{ok:bool,score:?int,coverage:?int,drift:?array,reason:string,message:string}
+	 */
+	private static function scan_now( $license_key ) {
+		$response = wp_remote_post(
+			ACCESSPROOF_WOO_SCAN_NOW_URL,
+			array(
+				'timeout'   => 30,
 				'sslverify' => true,
 				'headers'   => array( 'Content-Type' => 'application/json' ),
 				'body'      => wp_json_encode(
@@ -1343,29 +1851,316 @@ final class AccessProof_Woo {
 			)
 		);
 		if ( is_wp_error( $response ) ) {
-			return false;
+			return array(
+				'ok' => false, 'score' => null, 'coverage' => null, 'drift' => null,
+				'reason' => 'unreachable', 'message' => self::license_reason_message( 'unreachable' ),
+			);
 		}
 		$code = (int) wp_remote_retrieve_response_code( $response );
-		return $code >= 200 && $code < 300;
-	}
-	private static function license_notice_code( $result ) {
-		if ( 'valid' === $result['status'] && empty( $result['registered'] ) ) {
-			return 'license_valid_unregistered';
+		$body = json_decode( (string) wp_remote_retrieve_body( $response ), true );
+		if ( $code >= 200 && $code < 300 && is_array( $body ) && isset( $body['score'] ) && is_numeric( $body['score'] ) ) {
+			$score    = max( 0, min( 100, (int) $body['score'] ) );
+			$coverage = null;
+			if ( isset( $body['coverage_percent'] ) && is_numeric( $body['coverage_percent'] ) ) {
+				$coverage = (int) $body['coverage_percent'];
+			} elseif ( isset( $body['coverage']['coverage_percent'] ) && is_numeric( $body['coverage']['coverage_percent'] ) ) {
+				$coverage = (int) $body['coverage']['coverage_percent'];
+			}
+			$drift = self::normalize_drift( $body );
+			self::save_license_state(
+				array(
+					'last_scan' => array(
+						'score'       => $score,
+						'coverage'    => $coverage,
+						'scanned_at'  => time(),
+						'drift_alert' => $drift ? ! empty( $drift['alert'] ) : false,
+						'score_delta' => $drift ? $drift['score_delta'] : null,
+						'regressions' => $drift ? $drift['regressions'] : array(),
+					),
+				)
+			);
+			delete_transient( ACCESSPROOF_WOO_STATUS_TRANSIENT );
+			return array(
+				'ok' => true, 'score' => $score, 'coverage' => $coverage, 'drift' => $drift,
+				'reason' => '', 'message' => '',
+			);
 		}
-		return 'license_' . $result['status'];
+		$reason = '';
+		if ( is_array( $body ) && isset( $body['error'] ) ) {
+			$reason = sanitize_key( (string) $body['error'] );
+		} elseif ( is_array( $body ) && isset( $body['reason'] ) ) {
+			$reason = sanitize_key( (string) $body['reason'] );
+		}
+		return array(
+			'ok' => false, 'score' => null, 'coverage' => null, 'drift' => null,
+			'reason'  => '' !== $reason ? $reason : 'unreachable',
+			'message' => self::license_reason_message( '' !== $reason ? $reason : 'unreachable', $code ),
+		);
 	}
 
-	private static function store_license_result( $result ) {
-		update_option(
-			ACCESSPROOF_WOO_LICENSE_OPTION,
+	/**
+	 * Site status (latest score + drift) from the service, cached in a
+	 * 6-hour transient so wp-admin loads do not call out every time.
+	 * Only runs for a registered site with a saved key. The license
+	 * key is sent in a header first; if the service answers that it
+	 * needs the key as a query parameter, we retry once that way.
+	 * Failures are cached too (no hammering a down service) and simply
+	 * mean no drift notice until the cache expires or a scan/validate
+	 * clears it.
+	 *
+	 * @return array|null {checked_at,ok,score,drift}
+	 */
+	private static function site_status() {
+		$settings = self::settings();
+		if ( '' === (string) $settings['license_key'] || ! self::is_registered_for_current_site() ) {
+			return null;
+		}
+		$cached = get_transient( ACCESSPROOF_WOO_STATUS_TRANSIENT );
+		if ( is_array( $cached ) && isset( $cached['checked_at'] ) ) {
+			return $cached;
+		}
+
+		$site_url = home_url( '/' );
+		$attempts = array(
 			array(
-				'status'     => $result['status'],
-				'plan'       => $result['plan'],
-				'registered' => ! empty( $result['registered'] ),
-				'checked_at' => time(),
+				'url'     => add_query_arg( 'site_url', $site_url, ACCESSPROOF_WOO_STATUS_URL ),
+				'headers' => array(
+					'Authorization'          => 'Bearer ' . $settings['license_key'],
+					'X-AccessProof-License'  => $settings['license_key'],
+					'X-AccessProof-Site-Url' => $site_url,
+				),
 			),
-			false
+			array(
+				'url'     => add_query_arg(
+					array(
+						'license_key' => (string) $settings['license_key'],
+						'site_url'    => $site_url,
+					),
+					ACCESSPROOF_WOO_STATUS_URL
+				),
+				'headers' => array(),
+			),
 		);
+
+		$status = array(
+			'checked_at' => time(),
+			'ok'         => false,
+			'score'      => null,
+			'drift'      => null,
+		);
+		foreach ( $attempts as $index => $attempt ) {
+			$response = wp_remote_get(
+				$attempt['url'],
+				array(
+					'timeout'   => 5,
+					'sslverify' => true,
+					'headers'   => $attempt['headers'],
+				)
+			);
+			if ( is_wp_error( $response ) ) {
+				break;
+			}
+			$code = (int) wp_remote_retrieve_response_code( $response );
+			$body = json_decode( (string) wp_remote_retrieve_body( $response ), true );
+			if ( $code >= 200 && $code < 300 && is_array( $body ) ) {
+				$drift  = self::normalize_drift( $body );
+				$score  = null;
+				foreach ( array( 'score', 'latest_score', 'current_score' ) as $key ) {
+					if ( isset( $body[ $key ] ) && is_numeric( $body[ $key ] ) ) {
+						$score = (int) $body[ $key ];
+						break;
+					}
+				}
+				if ( null === $score && $drift && null !== $drift['score'] ) {
+					$score = $drift['score'];
+				}
+				$status = array(
+					'checked_at' => time(),
+					'ok'         => true,
+					'score'      => $score,
+					'drift'      => $drift,
+				);
+				break;
+			}
+			// Retry once with query-parameter auth only when the service
+			// says the header attempt lacked credentials.
+			$reason = '';
+			if ( is_array( $body ) && isset( $body['error'] ) ) {
+				$reason = sanitize_key( (string) $body['error'] );
+			} elseif ( is_array( $body ) && isset( $body['reason'] ) ) {
+				$reason = sanitize_key( (string) $body['reason'] );
+			}
+			$needs_query_auth = in_array( $reason, array( 'missing_key', 'missing_license', 'missing_license_key', 'unauthorized', 'invalid' ), true )
+				|| in_array( $code, array( 400, 401 ), true );
+			if ( 0 !== $index || ! $needs_query_auth ) {
+				break;
+			}
+		}
+		set_transient( ACCESSPROOF_WOO_STATUS_TRANSIENT, $status, 6 * HOUR_IN_SECONDS );
+		return $status;
+	}
+
+	/**
+	 * Drift admin notice: administrators only, only for a registered
+	 * site, backed by the 6-hour-cached site-status check.
+	 */
+	public static function drift_admin_notice() {
+		if ( ! is_admin() || ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+		$status = self::site_status();
+		if ( ! $status || empty( $status['ok'] ) || empty( $status['drift'] ) || empty( $status['drift']['alert'] ) ) {
+			return;
+		}
+		$drift = $status['drift'];
+		$state = self::license_state();
+		echo '<div class="notice notice-warning"><p><strong>'
+			. esc_html__( 'AccessProof drift alert:', 'accessproof-woo' ) . '</strong> ';
+		if ( null !== $drift['previous_score'] && null !== $drift['score'] ) {
+			echo sprintf(
+				/* translators: 1: previous score, 2: latest score, 3: signed change. */
+				esc_html__( 'your storefront baseline score dropped from %1$d to %2$d (%3$s).', 'accessproof-woo' ),
+				(int) $drift['previous_score'],
+				(int) $drift['score'],
+				esc_html( ( $drift['score_delta'] > 0 ? '+' : '' ) . (string) (int) $drift['score_delta'] )
+			) . ' ';
+		} elseif ( null !== $drift['score'] ) {
+			echo sprintf(
+				/* translators: %d: latest score. */
+				esc_html__( 'your latest storefront baseline score is %d and a regression was detected.', 'accessproof-woo' ),
+				(int) $drift['score']
+			) . ' ';
+		} else {
+			echo esc_html__( 'a regression was detected in your storefront baseline.', 'accessproof-woo' ) . ' ';
+		}
+		if ( ! empty( $drift['regressions'] ) ) {
+			echo sprintf(
+				/* translators: %s: comma-separated regressed check names. */
+				esc_html__( 'Regressed checks: %s.', 'accessproof-woo' ),
+				esc_html( implode( ', ', $drift['regressions'] ) )
+			) . ' ';
+		}
+		$evidence_url = isset( $state['evidence_url'] ) ? self::trusted_evidence_url( $state['evidence_url'] ) : '';
+		if ( '' !== $evidence_url ) {
+			echo '<a href="' . esc_url( $evidence_url ) . '" target="_blank" rel="noopener noreferrer">'
+				. esc_html__( 'View your dated evidence pack', 'accessproof-woo' ) . '</a> · ';
+		}
+		echo '<a href="' . esc_url( admin_url( 'admin.php?page=accessproof-woo-settings' ) ) . '">'
+			. esc_html__( 'Run a fresh scan from AccessProof settings', 'accessproof-woo' ) . '</a>.';
+		echo '</p></div>';
+	}
+
+	/**
+	 * Evidence-pack link + monitoring actions. The link itself is a
+	 * bearer credential (anyone with it can view the pack), so it is
+	 * shown only to users with manage_options, on both the dashboard
+	 * and settings screens.
+	 */
+	private static function render_evidence_section( $context ) {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+		$settings     = self::settings();
+		$state        = self::license_state();
+		$has_key      = '' !== (string) $settings['license_key'];
+		$evidence_url = isset( $state['evidence_url'] ) ? self::trusted_evidence_url( $state['evidence_url'] ) : '';
+		$registered   = self::is_registered_for_current_site( $state );
+		$return_page  = 'dashboard' === $context ? 'accessproof-woo' : 'accessproof-woo-settings';
+
+		echo '<h2>' . esc_html__( 'Evidence pack & monitoring (paid founding pilot)', 'accessproof-woo' ) . '</h2>';
+		if ( ! $has_key ) {
+			echo '<p>' . esc_html__( 'No license key saved. The free plugin is complete on its own; the optional paid founding pilot adds weekly re-scans, drift alerts and a dated evidence pack (dated findings, coverage, scan history and manual-review items).', 'accessproof-woo' )
+				. ( 'dashboard' === $context
+					? ' <a href="' . esc_url( admin_url( 'admin.php?page=accessproof-woo-settings' ) ) . '">' . esc_html__( 'Add a license key in Settings', 'accessproof-woo' ) . '</a>.'
+					: '' )
+				. '</p>';
+			return;
+		}
+
+		if ( '' !== $evidence_url && $registered ) {
+			echo '<p>' . esc_html__( 'This site is registered. Your dated evidence pack records findings, coverage, scan history and manual-review items:', 'accessproof-woo' ) . '</p>';
+			echo '<p><a class="button button-primary" href="' . esc_url( $evidence_url ) . '" target="_blank" rel="noopener noreferrer">'
+				. esc_html__( 'Open evidence pack', 'accessproof-woo' ) . '</a></p>';
+			if ( 'settings' === $context ) {
+				echo '<p><label for="apw-evidence-url">' . esc_html__( 'Evidence-pack link (keep private — anyone with this link can view the pack):', 'accessproof-woo' ) . '</label><br>'
+					. '<input type="text" class="large-text code" id="apw-evidence-url" readonly value="' . esc_attr( $evidence_url ) . '" onclick="this.select()"></p>';
+			}
+			$meta = array();
+			if ( ! empty( $state['registered_site_url'] ) ) {
+				$meta[] = sprintf(
+					/* translators: %s: registered site URL. */
+					__( 'Registered site: %s', 'accessproof-woo' ),
+					(string) $state['registered_site_url']
+				);
+			}
+			if ( ! empty( $state['evidence_registered_at'] ) ) {
+				$meta[] = sprintf(
+					/* translators: %s: date/time. */
+					__( 'Link issued: %s', 'accessproof-woo' ),
+					date_i18n( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), (int) $state['evidence_registered_at'] )
+				);
+			}
+			if ( ! empty( $state['evidence_rotated_at'] ) ) {
+				$meta[] = sprintf(
+					/* translators: %s: date/time. */
+					__( 'Last rotated: %s', 'accessproof-woo' ),
+					date_i18n( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), (int) $state['evidence_rotated_at'] )
+				);
+			}
+			if ( ! empty( $meta ) ) {
+				echo '<p class="description">' . esc_html( implode( ' · ', $meta ) ) . '</p>';
+			}
+			echo '<p class="description">' . esc_html__( '“Validate now” does not change this link. It only changes if you explicitly rotate it below (settings) or the registered site URL changes.', 'accessproof-woo' ) . '</p>';
+		} elseif ( ! empty( $state['registered'] ) && '' === $evidence_url ) {
+			echo '<p>' . esc_html__( 'This site was registered before evidence-pack links were stored in the plugin, so no link is saved here yet. Press “Validate now” once in Settings and the plugin will register once to retrieve and save your evidence-pack link.', 'accessproof-woo' ) . '</p>';
+		} else {
+			echo '<p>' . esc_html__( 'This site is not registered yet, so there is no evidence-pack link. Validate the license in Settings; on a valid license the plugin registers this site once and saves the evidence-pack link here.', 'accessproof-woo' ) . '</p>';
+		}
+
+		if ( ! empty( $state['last_scan'] ) && is_array( $state['last_scan'] ) && isset( $state['last_scan']['score'] ) ) {
+			$last = $state['last_scan'];
+			echo '<p>' . sprintf(
+				/* translators: 1: score, 2: coverage or empty, 3: date/time, 4: drift summary. */
+				esc_html__( 'Last on-demand scan: %1$d/100%2$s on %3$s.%4$s', 'accessproof-woo' ),
+				(int) $last['score'],
+				isset( $last['coverage'] ) && null !== $last['coverage']
+					? sprintf(
+						/* translators: %d: coverage percent. */
+						esc_html__( ' (coverage %d%%)', 'accessproof-woo' ),
+						(int) $last['coverage']
+					)
+					: '',
+				esc_html( date_i18n( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), isset( $last['scanned_at'] ) ? (int) $last['scanned_at'] : time() ) ),
+				! empty( $last['drift_alert'] )
+					? ' ' . esc_html__( 'Drift alert: the score dropped or a check regressed versus the previous scan — see the evidence pack.', 'accessproof-woo' )
+					: ( isset( $last['score_delta'] ) && null !== $last['score_delta']
+						? ' ' . sprintf(
+							/* translators: %s: signed score change. */
+							esc_html__( 'Change versus previous scan: %s.', 'accessproof-woo' ),
+							esc_html( ( $last['score_delta'] > 0 ? '+' : '' ) . (string) (int) $last['score_delta'] )
+						)
+						: '' )
+			) . '</p>';
+		}
+
+		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" class="apw-refresh-form">'
+			. '<input type="hidden" name="action" value="accessproof_scan_now">'
+			. '<input type="hidden" name="return_page" value="' . esc_attr( $return_page ) . '">';
+		wp_nonce_field( 'accessproof_scan_now' );
+		echo '<button type="submit" class="button">' . esc_html__( 'Run scan now', 'accessproof-woo' ) . '</button> '
+			. '<span class="description">' . esc_html__( 'Scans your public storefront page via AccessProof, stores the dated result in your evidence pack, and reports the score and any drift here.', 'accessproof-woo' ) . '</span></form>';
+
+		if ( 'settings' === $context && '' !== $evidence_url && $registered ) {
+			echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" class="apw-refresh-form">'
+				. '<input type="hidden" name="action" value="accessproof_rotate_evidence">';
+			wp_nonce_field( 'accessproof_rotate_evidence' );
+			echo '<button type="submit" class="button" data-apw-confirm="'
+				. esc_attr__( 'Rotate the evidence-pack link? The current link will stop working immediately, including anywhere you have shared it. A new link will be saved here.', 'accessproof-woo' )
+				. '">' . esc_html__( 'Rotate evidence link', 'accessproof-woo' ) . '</button> '
+				. '<span class="description"><strong>' . esc_html__( 'Warning:', 'accessproof-woo' ) . '</strong> '
+				. esc_html__( 'rotating immediately invalidates the current evidence-pack link everywhere it has been shared. Only rotate if the link may have leaked. “Validate now” never rotates it.', 'accessproof-woo' )
+				. '</span></form>';
+		}
 	}
 
 	/* -----------------------------------------------------------------
@@ -1474,9 +2269,15 @@ final class AccessProof_Woo {
 		if ( $clear_key ) {
 			$settings['license_key'] = '';
 			delete_option( ACCESSPROOF_WOO_LICENSE_OPTION );
+			delete_transient( ACCESSPROOF_WOO_STATUS_TRANSIENT );
 		} elseif ( '' !== $posted_key && $posted_key !== $old_key ) {
 			$settings['license_key'] = $posted_key;
 			$key_changed             = true;
+			// A different key means a different license: the previous
+			// key's registration/evidence link must not carry over or
+			// block registration under the new key.
+			delete_option( ACCESSPROOF_WOO_LICENSE_OPTION );
+			delete_transient( ACCESSPROOF_WOO_STATUS_TRANSIENT );
 		}
 		// Empty key field means "keep the saved key" (it is never re-displayed).
 
@@ -1499,9 +2300,69 @@ final class AccessProof_Woo {
 		if ( '' === (string) $settings['license_key'] ) {
 			self::redirect_with_notice( 'accessproof-woo-settings', 'license_missing' );
 		}
+		// validate_license() registers only when unregistered for this
+		// site, so this never rotates a shared evidence link.
 		$result = self::validate_license( (string) $settings['license_key'] );
 		self::store_license_result( $result );
 		self::redirect_with_notice( 'accessproof-woo-settings', self::license_notice_code( $result ) );
+	}
+
+	/**
+	 * Explicit evidence-link rotation: the ONLY action that
+	 * re-registers an already-registered site (invalidating the old
+	 * link). Administrator-only, nonce-checked, and the settings UI
+	 * warns + confirms before submitting.
+	 */
+	public static function handle_rotate_evidence() {
+		self::require_manage_options();
+		check_admin_referer( 'accessproof_rotate_evidence' );
+		$settings = self::settings();
+		if ( '' === (string) $settings['license_key'] ) {
+			self::redirect_with_notice( 'accessproof-woo-settings', 'license_missing' );
+		}
+		$registration = self::register_site( (string) $settings['license_key'], true );
+		if ( $registration['ok'] ) {
+			self::redirect_with_notice( 'accessproof-woo-settings', 'evidence_rotated' );
+		}
+		self::redirect_with_notice(
+			'accessproof-woo-settings',
+			'evidence_rotate_failed',
+			array( 'apw_reason' => $registration['reason'] )
+		);
+	}
+
+	/** On-demand scan; administrator-only (it spends the license). */
+	public static function handle_scan_now() {
+		self::require_manage_options();
+		check_admin_referer( 'accessproof_scan_now' );
+		$settings    = self::settings();
+		$return_page = isset( $_POST['return_page'] ) ? sanitize_key( wp_unslash( $_POST['return_page'] ) ) : 'accessproof-woo-settings';
+		if ( ! in_array( $return_page, array( 'accessproof-woo', 'accessproof-woo-settings' ), true ) ) {
+			$return_page = 'accessproof-woo-settings';
+		}
+		if ( '' === (string) $settings['license_key'] ) {
+			self::redirect_with_notice( 'accessproof-woo-settings', 'license_missing' );
+		}
+		$scan = self::scan_now( (string) $settings['license_key'] );
+		if ( $scan['ok'] ) {
+			$drift = $scan['drift'];
+			self::redirect_with_notice(
+				$return_page,
+				'scan_done',
+				array(
+					'apw_score'       => (int) $scan['score'],
+					'apw_coverage'    => null !== $scan['coverage'] ? (int) $scan['coverage'] : -1,
+					'apw_delta'       => $drift && null !== $drift['score_delta'] ? (int) $drift['score_delta'] : 999,
+					'apw_drift_alert' => $drift && ! empty( $drift['alert'] ) ? 1 : 0,
+					'apw_regressions' => $drift ? count( $drift['regressions'] ) : 0,
+				)
+			);
+		}
+		self::redirect_with_notice(
+			$return_page,
+			'scan_failed',
+			array( 'apw_reason' => $scan['reason'] )
+		);
 	}
 
 	public static function handle_create_statement() {
@@ -1576,8 +2437,9 @@ final class AccessProof_Woo {
 	private static function notice_text( $code ) {
 		$notices = array(
 			'settings_saved'    => array( 'success', __( 'Settings saved.', 'accessproof-woo' ) ),
-			'license_valid'     => array( 'success', __( 'License validated and this site is registered for the AccessProof founding pilot. Monitoring and evidence packs are being onboarded for founding-pilot stores; we will contact you to activate them.', 'accessproof-woo' ) ),
-			'license_valid_unregistered' => array( 'warning', __( 'License validated, but site registration did not complete just now, so founding-pilot onboarding is not finished yet. Press “Validate now” again later to retry registration. Free features are unaffected.', 'accessproof-woo' ) ),
+			'license_valid'     => array( 'success', __( 'License validated. If this site was already registered, your existing evidence-pack link is unchanged; if it has just registered, the new evidence-pack link is saved in the “Evidence pack & monitoring” section below. Monitoring is being onboarded for founding-pilot stores.', 'accessproof-woo' ) ),
+			'license_valid_unregistered' => array( 'warning', __( 'License validated, but site registration did not complete, so founding-pilot onboarding is not finished yet and no evidence-pack link is saved. Because the site is not registered yet, pressing “Validate now” once later safely retries registration. Free features are unaffected.', 'accessproof-woo' ) ),
+			'evidence_rotated'  => array( 'success', __( 'Evidence-pack link rotated. The old link no longer works anywhere it was shared; the new link is saved in the “Evidence pack & monitoring” section below.', 'accessproof-woo' ) ),
 			'license_invalid'   => array( 'error', __( 'That license key was not recognised for this store. Free features are unaffected.', 'accessproof-woo' ) ),
 			'license_unreachable' => array( 'warning', __( 'The license service could not be reached, so your key has not been checked yet — this does not mean the key is wrong. Your key is saved and free features are unaffected; try “Validate now” later.', 'accessproof-woo' ) ),
 			'license_not_configured' => array( 'warning', __( 'Your key is saved, but the AccessProof license service is not fully configured yet (founding-pilot onboarding), so the key could not be checked. This does not mean your key is wrong. Free features are unaffected; try “Validate now” later or contact hi@omnilert.tech.', 'accessproof-woo' ) ),
@@ -1588,7 +2450,19 @@ final class AccessProof_Woo {
 			'statement_failed'  => array( 'error', __( 'The draft statement page could not be created. Check your page permissions and try again.', 'accessproof-woo' ) ),
 			'alts_none'         => array( 'warning', __( 'No alt text was written. Select at least one image with non-empty draft text.', 'accessproof-woo' ) ),
 		);
-		return isset( $notices[ $code ] ) ? $notices[ $code ] : null;
+		if ( isset( $notices[ $code ] ) ) {
+			return $notices[ $code ];
+		}
+		// Per-reason license notices (activation limit, unknown benefit,
+		// storage/configuration, expiry, ...): the explanation and next
+		// step come from license_reason_message(), never a generic retry.
+		if ( 0 === strpos( $code, 'license_' ) ) {
+			$reason = substr( $code, strlen( 'license_' ) );
+			$type   = in_array( $reason, array( 'activation_limit_reached', 'unknown_benefit', 'expired', 'revoked', 'invalid' ), true )
+				? 'error' : 'warning';
+			return array( $type, self::license_reason_message( $reason ) );
+		}
+		return null;
 	}
 
 	private static function page_header( $title ) {
@@ -1610,6 +2484,50 @@ final class AccessProof_Woo {
 				esc_html__( 'Alt text / decorative marking written for %1$d image(s). %2$d skipped (empty draft, invalid image, or no permission to edit that attachment).', 'accessproof-woo' ),
 				$updated,
 				$skipped
+			) . '</p></div>';
+		} elseif ( 'scan_done' === $code ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only scan summary, integers only.
+			$score = isset( $_GET['apw_score'] ) ? max( 0, min( 100, intval( wp_unslash( $_GET['apw_score'] ) ) ) ) : 0;
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only scan summary, integers only.
+			$coverage = isset( $_GET['apw_coverage'] ) ? intval( wp_unslash( $_GET['apw_coverage'] ) ) : -1;
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only scan summary, integers only.
+			$delta = isset( $_GET['apw_delta'] ) ? intval( wp_unslash( $_GET['apw_delta'] ) ) : 999;
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only scan summary, integers only.
+			$drift_alert = isset( $_GET['apw_drift_alert'] ) ? absint( wp_unslash( $_GET['apw_drift_alert'] ) ) : 0;
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only scan summary, integers only.
+			$regressions = isset( $_GET['apw_regressions'] ) ? absint( wp_unslash( $_GET['apw_regressions'] ) ) : 0;
+			echo '<div class="notice notice-' . ( $drift_alert ? 'warning' : 'success' ) . ' is-dismissible"><p>' . sprintf(
+				/* translators: 1: score, 2: coverage suffix, 3: drift/change suffix. */
+				esc_html__( 'Scan complete: %1$d/100%2$s. The dated result was stored in your evidence pack.%3$s', 'accessproof-woo' ),
+				$score,
+				$coverage >= 0 ? sprintf(
+					/* translators: %d: coverage percent. */
+					esc_html__( ' (coverage %d%%)', 'accessproof-woo' ),
+					$coverage
+				) : '',
+				$drift_alert
+					? ' ' . sprintf(
+						/* translators: 1: signed score change, 2: regressed check count. */
+						esc_html__( 'Drift alert: change versus the previous scan is %1$s with %2$d regressed check(s) — open the evidence pack for the dated findings.', 'accessproof-woo' ),
+						esc_html( 999 === $delta ? '—' : ( $delta > 0 ? '+' : '' ) . (string) $delta ),
+						$regressions
+					)
+					: ( 999 !== $delta ? ' ' . sprintf(
+						/* translators: %s: signed score change. */
+						esc_html__( 'Change versus previous scan: %s. No drift alert.', 'accessproof-woo' ),
+						esc_html( ( $delta > 0 ? '+' : '' ) . (string) $delta )
+					) : ' ' . esc_html__( 'No previous scan to compare against yet, so no drift was calculated.', 'accessproof-woo' ) )
+			) . '</p></div>';
+		} elseif ( 'scan_failed' === $code || 'evidence_rotate_failed' === $code ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only reason code, mapped through an allow-listed message table.
+			$reason = isset( $_GET['apw_reason'] ) ? sanitize_key( wp_unslash( $_GET['apw_reason'] ) ) : 'unreachable';
+			echo '<div class="notice notice-warning is-dismissible"><p>' . sprintf(
+				/* translators: 1: action that failed, 2: reason explanation. */
+				esc_html__( '%1$s did not complete. %2$s', 'accessproof-woo' ),
+				'scan_failed' === $code
+					? esc_html__( 'The on-demand scan', 'accessproof-woo' )
+					: esc_html__( 'Evidence-link rotation (your current link still works)', 'accessproof-woo' ),
+				esc_html( self::license_reason_message( $reason ) )
 			) . '</p></div>';
 		} elseif ( '' !== $code ) {
 			$notice = self::notice_text( $code );
@@ -1656,16 +2574,38 @@ final class AccessProof_Woo {
 		echo '<button type="submit" class="button">' . esc_html__( 'Refresh audit now', 'accessproof-woo' ) . '</button></form>';
 	}
 
+	/** Render statement evidence/possible lists (escaped). */
+	private static function statement_evidence_list( $items ) {
+		echo '<ul class="apw-evidence">';
+		foreach ( $items as $item ) {
+			echo '<li><strong>' . esc_html( $item['source'] ) . ':</strong> ';
+			echo ! empty( $item['url'] )
+				? '<a href="' . esc_url( $item['url'] ) . '" target="_blank" rel="noopener noreferrer">' . esc_html( $item['label'] ) . '</a>'
+				: esc_html( $item['label'] );
+			if ( ! empty( $item['edit'] ) ) {
+				echo ' (<a href="' . esc_url( $item['edit'] ) . '">' . esc_html__( 'edit', 'accessproof-woo' ) . '</a>)';
+			}
+			echo '</li>';
+		}
+		echo '</ul>';
+	}
+
 	/** Warning HTML when one attachment is shared by multiple products. */
 	private static function shared_warning( $row ) {
-		$product_count = isset( $row['product_ids'] ) ? count( $row['product_ids'] ) : 0;
+		$product_count = isset( $row['product_count'] )
+			? (int) $row['product_count']
+			: ( isset( $row['product_ids'] ) ? count( $row['product_ids'] ) : 0 );
 		if ( $product_count <= 1 ) {
 			return '';
 		}
+		$count_label = ! empty( $row['product_count_capped'] )
+			/* translators: %d: minimum number of products sharing this image. */
+			? sprintf( esc_html__( 'at least %d', 'accessproof-woo' ), $product_count )
+			: esc_html( (string) $product_count );
 		return '<br><span class="apw-shared-warning">' . sprintf(
-			/* translators: %d: number of products sharing this image. */
-			esc_html__( 'Shared image: used by %d products. Alt text lives on the attachment, so approving writes it for every product using this image, and the draft is based on the first product listed. Check it fits all of them, or use separate image copies per product.', 'accessproof-woo' ),
-			$product_count
+			/* translators: %s: number (or minimum number) of products sharing this image. */
+			esc_html__( 'Shared image: used by %s products. Alt text lives on the attachment, so approving writes it for every product using this image, and the draft is based on the first product listed. Check it fits all of them, or use separate image copies per product.', 'accessproof-woo' ),
+			$count_label // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped above.
 		) . '</span>';
 	}
 	private static function issue_badges( $issues ) {
@@ -1698,8 +2638,21 @@ final class AccessProof_Woo {
 		if ( $total_pages <= 1 ) {
 			return;
 		}
+		// Windowed pagination: at the 5,000-row cap there are 100 pages,
+		// so never render one link per page — first/last plus a window
+		// around the current page, with ellipses for the gaps.
+		$pages = array( 1, $total_pages );
+		for ( $i = max( 1, $current - 2 ); $i <= min( $total_pages, $current + 2 ); $i++ ) {
+			$pages[] = $i;
+		}
+		$pages = array_values( array_unique( $pages ) );
+		sort( $pages );
 		echo '<div class="tablenav"><div class="tablenav-pages">';
-		for ( $i = 1; $i <= $total_pages; $i++ ) {
+		$previous = 0;
+		foreach ( $pages as $i ) {
+			if ( $previous && $i > $previous + 1 ) {
+				echo '<span class="tablenav-pages-navspan" aria-hidden="true">…</span> ';
+			}
 			$url = add_query_arg(
 				array(
 					'page'      => $page_slug,
@@ -1712,6 +2665,7 @@ final class AccessProof_Woo {
 			} else {
 				echo '<a class="button" href="' . esc_url( $url ) . '">' . esc_html( (string) $i ) . '</a> ';
 			}
+			$previous = $i;
 		}
 		echo '</div></div>';
 	}
@@ -1753,22 +2707,20 @@ final class AccessProof_Woo {
 
 		echo '<h2>' . esc_html__( 'Accessibility statement', 'accessproof-woo' ) . '</h2>';
 		if ( $statement['detected'] ) {
-			echo '<p>' . esc_html__( 'Detected in published pages, menus or widgets:', 'accessproof-woo' ) . '</p><ul class="apw-evidence">';
-			foreach ( $statement['evidence'] as $item ) {
-				echo '<li><strong>' . esc_html( $item['source'] ) . ':</strong> ';
-				echo $item['url']
-					? '<a href="' . esc_url( $item['url'] ) . '" target="_blank" rel="noopener noreferrer">' . esc_html( $item['label'] ) . '</a>'
-					: esc_html( $item['label'] );
-				if ( $item['edit'] ) {
-					echo ' (<a href="' . esc_url( $item['edit'] ) . '">' . esc_html__( 'edit', 'accessproof-woo' ) . '</a>)';
-				}
-				echo '</li>';
-			}
-			echo '</ul>';
+			echo '<p>' . esc_html__( 'Detected (strong match) in published pages, menus, template parts or widgets:', 'accessproof-woo' ) . '</p>';
+			self::statement_evidence_list( $statement['evidence'] );
 		} else {
-			echo '<p>' . esc_html__( 'Not detected in published pages, menus (including footer locations), template parts or widgets. Detection uses English terms only (“accessibility” / “accessibility statement”), so a statement published only under a non-English title or slug will be missed; a statement in a theme template, PDF or external page would also not be seen.', 'accessproof-woo' )
+			echo '<p>' . esc_html__( 'Not detected: no strong match (statement slug, statement/policy title or link) in published pages, menus (including footer locations), template parts or widgets. A page that merely mentions accessibility does not count. Detection uses English terms only (“accessibility” / “accessibility statement”), so a statement published only under a non-English title or slug will be missed; a statement in a theme template, PDF or external page would also not be seen.', 'accessproof-woo' )
 				. ' <a href="' . esc_url( admin_url( 'admin.php?page=accessproof-woo-statement' ) ) . '">' . esc_html__( 'Generate an honest draft from these findings', 'accessproof-woo' ) . '</a>.</p>';
 		}
+		if ( ! empty( $statement['possible'] ) ) {
+			echo '<p>' . esc_html__( 'Possible accessibility references (mentions only — not counted as a detected statement; check whether one of these is your statement, and if so give it a statement title/slug and link it from your footer):', 'accessproof-woo' ) . '</p>';
+			self::statement_evidence_list( $statement['possible'] );
+		}
+
+		// Evidence-pack link + scan-now (manage_options only; the link
+		// is a bearer credential and is never shown to shop managers).
+		self::render_evidence_section( 'dashboard' );
 
 		echo '<h2>' . esc_html__( 'Prioritised fix list', 'accessproof-woo' ) . '</h2>';
 		if ( empty( $audit['rows'] ) ) {
@@ -1873,20 +2825,15 @@ final class AccessProof_Woo {
 		$contact   = '' !== $settings['contact_email'] ? $settings['contact_email'] : get_option( 'admin_email' );
 
 		if ( $statement['detected'] ) {
-			echo '<p>' . esc_html__( 'An accessibility statement reference was detected:', 'accessproof-woo' ) . '</p><ul class="apw-evidence">';
-			foreach ( $statement['evidence'] as $item ) {
-				echo '<li><strong>' . esc_html( $item['source'] ) . ':</strong> ';
-				echo $item['url']
-					? '<a href="' . esc_url( $item['url'] ) . '" target="_blank" rel="noopener noreferrer">' . esc_html( $item['label'] ) . '</a>'
-					: esc_html( $item['label'] );
-				if ( $item['edit'] ) {
-					echo ' (<a href="' . esc_url( $item['edit'] ) . '">' . esc_html__( 'edit', 'accessproof-woo' ) . '</a>)';
-				}
-				echo '</li>';
-			}
-			echo '</ul><p class="description">' . esc_html__( 'Detection only proves a page or link exists — not that its contents are accurate or current. Detection uses English terms only (“accessibility” / “accessibility statement”). Regenerate a draft below whenever findings change, and keep the published statement dated.', 'accessproof-woo' ) . '</p>';
+			echo '<p>' . esc_html__( 'An accessibility statement was detected (strong match — statement slug, statement/policy title, or a link to one):', 'accessproof-woo' ) . '</p>';
+			self::statement_evidence_list( $statement['evidence'] );
+			echo '<p class="description">' . esc_html__( 'Detection only proves a page or link exists — not that its contents are accurate or current. Detection uses English terms only (“accessibility” / “accessibility statement”). Regenerate a draft below whenever findings change, and keep the published statement dated.', 'accessproof-woo' ) . '</p>';
 		} else {
-			echo '<p>' . esc_html__( 'No accessibility statement was detected in published pages, menus (including footer locations), template parts or widgets. Detection uses English terms only (“accessibility” / “accessibility statement”), so a statement published only under a non-English title or slug (for example Barrierefreiheit or accessibilité) will be missed. If one exists in a theme template, PDF or external page, this check also cannot see it — link it from your footer so customers (and auditors) can find it.', 'accessproof-woo' ) . '</p>';
+			echo '<p>' . esc_html__( 'No accessibility statement was detected: no strong match (statement slug, statement/policy title or link) in published pages, menus (including footer locations), template parts or widgets. A page or link that merely mentions accessibility does not count. Detection uses English terms only (“accessibility” / “accessibility statement”), so a statement published only under a non-English title or slug (for example Barrierefreiheit or accessibilité) will be missed, as will a statement page with an unrelated title and slug that nothing links to. If one exists in a theme template, PDF or external page, this check also cannot see it — link it from your footer so customers (and auditors) can find it.', 'accessproof-woo' ) . '</p>';
+		}
+		if ( ! empty( $statement['possible'] ) ) {
+			echo '<p>' . esc_html__( 'Possible accessibility references (mentions only — not counted as a detected statement). If one of these is your statement, give it a statement title/slug (for example “Accessibility statement” at /accessibility-statement/) and link it from your footer so customers and this check can find it:', 'accessproof-woo' ) . '</p>';
+			self::statement_evidence_list( $statement['possible'] );
 		}
 
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" class="apw-refresh-form">'
@@ -1985,10 +2932,22 @@ final class AccessProof_Woo {
 					? date_i18n( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), (int) $license['checked_at'] )
 					: '';
 				$status_labels = array(
-					'valid'          => __( 'valid', 'accessproof-woo' ),
-					'invalid'        => __( 'not recognised', 'accessproof-woo' ),
-					'unreachable'    => __( 'not checked — service unreachable (key may still be valid)', 'accessproof-woo' ),
-					'not_configured' => __( 'not checked — license service not fully configured yet (key may still be valid)', 'accessproof-woo' ),
+					'valid'                    => __( 'valid', 'accessproof-woo' ),
+					'invalid'                  => __( 'not recognised', 'accessproof-woo' ),
+					'activation_limit_reached' => __( 'valid key, but already activated on the maximum number of stores (Store 1, Agency 5)', 'accessproof-woo' ),
+					'unknown_benefit'          => __( 'key found, but its plan is not recognised by the service', 'accessproof-woo' ),
+					'expired'                  => __( 'expired', 'accessproof-woo' ),
+					'revoked'                  => __( 'revoked', 'accessproof-woo' ),
+					'not_active'               => __( 'not currently active', 'accessproof-woo' ),
+					'unknown_status'           => __( 'status not confirmed by the payment provider', 'accessproof-woo' ),
+					'rate_limited'             => __( 'checks paused after too many attempts (wait about an hour)', 'accessproof-woo' ),
+					'unreachable'              => __( 'not checked — service unreachable (key may still be valid)', 'accessproof-woo' ),
+					'upstream_unreachable'     => __( 'not checked — service unreachable (key may still be valid)', 'accessproof-woo' ),
+					'upstream_error'           => __( 'not checked — service error (key may still be valid)', 'accessproof-woo' ),
+					'not_configured'           => __( 'not checked — license service not fully configured yet (key may still be valid)', 'accessproof-woo' ),
+					'benefit_mapping_not_configured' => __( 'not checked — plan mapping not configured on the service yet (key may still be valid)', 'accessproof-woo' ),
+					'storage_not_configured'   => __( 'not checked — service storage not configured yet (key may still be valid)', 'accessproof-woo' ),
+					'storage_error'            => __( 'not checked — service storage error (key may still be valid)', 'accessproof-woo' ),
 				);
 				$status_label  = isset( $status_labels[ $license['status'] ] ) ? $status_labels[ $license['status'] ] : $license['status'];
 				echo '<p class="description">' . sprintf(
@@ -1999,16 +2958,19 @@ final class AccessProof_Woo {
 					! empty( $license['registered'] ) ? esc_html__( ' — site registered for founding pilot', 'accessproof-woo' ) : '',
 					esc_html( $checked )
 				) . '</p>';
+				if ( $is_admin && ! empty( $license['message'] ) ) {
+					echo '<p class="description">' . esc_html( $license['message'] ) . '</p>';
+				}
 			}
 		}
 		echo '<p class="description">' . sprintf(
 			/* translators: %s: AccessProof website link. */
-			esc_html__( 'The free plugin is complete on its own. An optional paid AccessProof subscription (%s) is currently a founding pilot: monitoring (weekly re-scans and drift alerts) and dated evidence packs are being onboarded store by store for founding-pilot customers and are not yet a fully automated, self-serve service. Do not subscribe expecting instant automated monitoring — founding-pilot activation is arranged with you after registration. Store $29/mo, Agency $79/mo for 5 stores.', 'accessproof-woo' ),
+			esc_html__( 'The free plugin is complete on its own. An optional paid AccessProof subscription (%s) is currently a founding pilot: monitoring (weekly re-scans and drift alerts) and dated evidence packs (dated findings, coverage, scan history and manual-review items) are being onboarded store by store for founding-pilot customers and are not yet a fully automated, self-serve service. Do not subscribe expecting instant automated monitoring — founding-pilot activation is arranged with you after registration. Store $29/mo for 1 store, Agency $79/mo for 5 stores.', 'accessproof-woo' ),
 			'<a href="' . esc_url( ACCESSPROOF_WOO_HOME_URL ) . '" target="_blank" rel="noopener noreferrer">accessproof.omnilert.tech</a>'
 		) . '</p>';
 		echo '<p class="description">' . sprintf(
 			/* translators: 1: terms link, 2: privacy link. */
-			esc_html__( 'External-service disclosure: when an administrator saves a new license key or presses “Validate now”, this plugin sends only the license key and this site’s home URL to accessproof.omnilert.tech (license validation, and site registration after a valid license). No catalog, customer or order data is sent by this plugin, there is no tracking, and no other external calls are made. The free web grader on the website is separate and this plugin sends it nothing. Founding-pilot monitoring, once activated for your store, separately fetches your public store pages from our servers. Terms: %1$s · Privacy: %2$s', 'accessproof-woo' ),
+			esc_html__( 'External-service disclosure: when an administrator saves a new license key or presses “Validate now”, this plugin sends the license key and this site’s home URL to accessproof.omnilert.tech for license validation; after a valid license, if this site is not already registered, it also sends the site admin email to register the site and retrieve the evidence-pack link (re-validating a registered site does not re-register or change the link). Pressing “Run scan now” sends the license key and home URL for an on-demand scan, “Rotate evidence link” re-registers to issue a new link, and once registered the plugin checks site status for drift notices at most once every 6 hours (license key and home URL). No catalog, customer or order data is sent by this plugin, and there is no tracking. The free web grader on the website is separate and this plugin sends it nothing. Founding-pilot monitoring, once activated for your store, separately fetches your public store pages from our servers. Terms: %1$s · Privacy: %2$s', 'accessproof-woo' ),
 			'<a href="https://accessproof.omnilert.tech/terms" target="_blank" rel="noopener noreferrer">accessproof.omnilert.tech/terms</a>',
 			'<a href="https://accessproof.omnilert.tech/privacy" target="_blank" rel="noopener noreferrer">accessproof.omnilert.tech/privacy</a>'
 		) . '</p>';
@@ -2021,9 +2983,11 @@ final class AccessProof_Woo {
 			echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 			echo '<input type="hidden" name="action" value="accessproof_validate_license">';
 			wp_nonce_field( 'accessproof_validate_license' );
-			echo '<p><button type="submit" class="button">' . esc_html__( 'Validate license now', 'accessproof-woo' ) . '</button></p>';
+			echo '<p><button type="submit" class="button">' . esc_html__( 'Validate license now', 'accessproof-woo' ) . '</button> '
+				. '<span class="description">' . esc_html__( 'Safe to press again: if this site is already registered, validation does not re-register and your evidence-pack link stays the same.', 'accessproof-woo' ) . '</span></p>';
 			echo '</form>';
 		}
+		self::render_evidence_section( 'settings' );
 		self::page_footer();
 	}
 }

@@ -1,5 +1,72 @@
 # QA notes — AccessProof for WooCommerce plugin v1.0.0
 
+## Gauntlet round 2 fixes (2026-12-12, worker B2 — plugin only)
+
+- **Install evidence (reconciled):** WP Playground activation proof —
+  WordPress 7.2 + WooCommerce, plugin activates OK (parent-verified
+  12 Dec 2026). That is activation only: a seeded-catalog audit run
+  (counts, drafts, statement check, capability matrix) is **still
+  owed**, as are `php -l` (no PHP binary in sandbox; `php-parser`
+  parse check used, all PHP files pass) and a Plugin Check run.
+- **H1 evidence link:** `register_site()` now parses and stores
+  `evidence_url` + token state (`evidence_token_state`,
+  `registered_site_url`, issued/rotated timestamps) in the license
+  option; only links on `https://accessproof.omnilert.tech/evidence/…`
+  are stored/shown. Link displayed in Settings (open button + copyable
+  field) and on the dashboard, **manage_options only** in both places.
+  "Validate now" registers **only** when unregistered for the current
+  site (www/apex and http/https count as the same site; a legacy
+  registered state with no stored link registers once to retrieve it)
+  and never rotates a shared link. Explicit "Rotate evidence link"
+  button (Settings, manage_options + nonce, visible warning + JS
+  confirm) is the only rotation path; failed rotation preserves the
+  old link. Registration now includes `admin_email`. Changing the
+  license key clears the previous registration/evidence state;
+  removing the key deletes it. "Run scan now" button (dashboard +
+  Settings, manage_options + nonce) POSTs `{license_key, site_url}`
+  to `/api/site/scan-now` and shows score/coverage/drift (notice +
+  stored last-scan summary). Drift admin notice: `admin_notices`,
+  administrators only, registered sites only, GET
+  `/api/site/status` cached in a 6h transient (failures cached too;
+  cleared on validate/register/rotate/scan). Key sent in
+  `Authorization: Bearer`/`X-AccessProof-License` headers first, with
+  one query-parameter retry if the service reports missing
+  credentials — parent/Worker owner should confirm the status
+  endpoint's auth contract and drop the fallback if headers are
+  accepted.
+- **H3 readme claims:** paid evidence pack now described everywhere
+  (description + FAQ) as dated findings, coverage, scan history and
+  manual-review items. No white-label, fixes or statement-version
+  promises remain in the plugin. Founding-pilot framing kept.
+  External Services now also discloses admin email at registration,
+  scan-now, rotation and the 6-hourly status check. Screenshots:
+  readme still lists 5 (parent generates PNGs for SVN `assets/`).
+  `Contributors: omnilertlab` unchanged (parent verifies the WP.org
+  username).
+- **M3 license messages:** per-reason copy + stored status/message for
+  `activation_limit_reached` (Store 1 / Agency 5, www/apex = same
+  store, retrying will not help, move/upgrade/contact paths),
+  `unknown_benefit`, `storage_not_configured`/`storage_error`,
+  `not_configured`/`benefit_mapping_not_configured`, `expired`,
+  `revoked`, `not_active`/`unknown_status`, `rate_limited`,
+  `unreachable`/`upstream_*`, `invalid`/`not_found`. No generic
+  infinite-retry copy remains for terminal states.
+- **M4 statement/audit residuals:** statement detection is tiered —
+  "detected" needs a strong match (known slug, statement/policy
+  title/label, link to a statement slug, or accessibility-titled page
+  whose content names the statement); mere "accessibility" mentions
+  are listed as possible references, not counted. Page lookup no
+  longer LIKE-scans `post_content` across all pages (title/slug query
+  + common slugs; content inspected for candidates only; template
+  parts still content-searched, bounded post type). Audit rows:
+  per-row product-ID sample capped at 10 with exact/lower-bound
+  product count labelled in the shared-image warning, full image map
+  freed before caching, pagination windowed (no 100-link page list).
+  Materialisation limit documented in code + readme FAQ: rows are
+  built in memory bounded by the 5,000/5,000 caps and rendered
+  50/page; the 6h transient bounds frequency, not peak memory.
+- Zip rebuilt from source and verified byte-identical (see below).
+
 Date: 2026-12-12 (gauntlet fix pass, worker B — plugin only).
 PHP syntax: `php-parser` (npm, installed in /tmp) parses all PHP files
 (`accessproof-woo.php`, `uninstall.php`, `index.php`,
@@ -98,13 +165,14 @@ updated to match).
    common-slug page, FSE footer template part, non-English statement
    (expected miss), draft creation + slug collision, checklist/
    placeholder rendering in the block editor.
-5. License flow against the live Worker contract: validate
-   `{license_key, site_url, plugin, version}` → valid / invalid /
-   `not_configured` / unreachable, then register
-   `{license_key, site_url}` → 2xx; valid-but-register-fails path.
-   Worker must implement `/api/site/register` and return the
-   `reason` values the plugin maps (`not_configured`, `not_found`,
-   `expired`, `not_active`, `revoked`, `invalid`).
+5. License flow against the live Worker contract (round 2): validate
+   → valid registers once and stores the evidence link; second
+   "Validate now" must NOT rotate it; explicit rotate must issue a
+   new link and kill the old; scan-now returns score/drift; status
+   endpoint auth contract (headers vs query) confirmed and drift
+   notice fires on a regressed scan; per-reason messages for
+   activation-limit / unknown-benefit / storage / not-configured /
+   unreachable. Seeded-catalog audit still owed (see top).
 6. Parent-supplied WP.org assets: screenshot-1..5.png, icon, banner;
    confirm `Contributors: omnilertlab` is the real WP.org username;
    confirm `/terms` and `/privacy` pages are live before submission.

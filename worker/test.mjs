@@ -181,7 +181,9 @@ await test("statement detection: real statement links pass, mentions fail", () =
     "https://example.com/").findings.find((f) => f.id === "statement").status;
   assert.equal(page(`<a href="/accessibility-statement">Read more</a>`), "pass");
   assert.equal(page(`<a href="/pages/accessibility">Accessibility</a>`), "pass");
-  assert.equal(page(`<a href="/legal">Accessibility statement</a>`), "pass");
+  assert.equal(page(`<a href="/legal">Accessibility statement</a>`), "fail"); // label alone, path must be statement-like
+  assert.equal(page(`<a href="/sale">Accessibility statement</a>`), "fail");
+  assert.equal(page(`<a href="/accessibility/statement">Accessibility statement</a>`), "pass");
   assert.equal(page(`<a href="/barrierefreiheit">Barrierefreiheit</a>`), "pass");
   assert.equal(page(`<a href="/blog/accessibility">Accessibility</a>`), "fail");
   assert.equal(page(`<a href="/blog/accessibility-tips">Accessibility tips</a>`), "fail");
@@ -290,36 +292,128 @@ await test("plain HMAC fallback is gone; malformed whsec fails closed", async ()
 
 /* ---------- fakes: D1 + fetch ---------- */
 function fakeDb() {
-  const db = { licenses: new Map(), sites: [], scans: [], events: new Set(), nextSite: 1, nextScan: 1 };
+  const db = {
+    licenses: new Map(), sites: [], scans: [], events: new Set(),
+    rateCounters: new Map(), nextSite: 1, nextScan: 1,
+  };
+  const enrich = (site) => {
+    const lic = db.licenses.get(site.license_hash) || {};
+    return { ...site, tier: lic.tier, polar_license_id: lic.polar_license_id || null,
+      customer_id: lic.customer_id || null, customer_email: lic.customer_email || null,
+      subscription_id: lic.subscription_id || null };
+  };
+  const deactivateWhere = (sql, args) => {
+    let n = 0;
+    for (const s of db.sites) {
+      if (s.active !== 1) continue;
+      let match = false;
+      if (sql.includes("license_hash = ?")) match = s.license_hash === args[0];
+      else if (sql.includes("LOWER(admin_email) = ?")) match = (s.admin_email || "") === args[0];
+      else if (sql.includes("id = ?")) match = s.id === args[0];
+      if (match) { s.active = 0; n++; }
+    }
+    return n;
+  };
   db.prepare = (sql) => ({
     bind(...args) {
       return {
         async run() {
+          if (sql.includes("CREATE TABLE") || sql.includes("ALTER TABLE")) {
+            return { meta: { changes: 0 } };
+          }
+          if (sql.includes("DELETE FROM rate_counters")) {
+            for (const [k, v] of db.rateCounters) if (v.window_end < args[0]) db.rateCounters.delete(k);
+            return { meta: { changes: 0 } };
+          }
           if (sql.includes("INSERT INTO licenses")) {
-            db.licenses.set(args[0], { license_hash: args[0], tier: args[1] });
+            const prev = db.licenses.get(args[0]) || {};
+            db.licenses.set(args[0], { ...prev, license_hash: args[0], tier: args[1] });
             return { meta: { changes: 1 } };
           }
+          if (sql.includes("UPDATE licenses SET polar_license_id")) {
+            const lic = db.licenses.get(args[6]);
+            if (lic) {
+              lic.polar_license_id = args[0] ?? lic.polar_license_id ?? null;
+              lic.customer_id = args[1] ?? lic.customer_id ?? null;
+              lic.customer_email = args[2] ?? lic.customer_email ?? null;
+              lic.subscription_id = args[3] ?? lic.subscription_id ?? null;
+              lic.license_status = args[4];
+              lic.last_validated_at = args[5];
+              lic.deactivated_at = null; lic.deactivation_reason = null;
+            }
+            return { meta: { changes: lic ? 1 : 0 } };
+          }
+          if (sql.includes("UPDATE licenses SET tier")) {
+            const lic = db.licenses.get(args[2]);
+            if (lic) lic.tier = args[0];
+            return { meta: { changes: lic ? 1 : 0 } };
+          }
+          if (sql.includes("UPDATE licenses SET deactivated_at")) {
+            const lic = db.licenses.get(args[3]);
+            if (lic) { lic.deactivated_at = args[0]; lic.deactivation_reason = args[1]; lic.license_status = args[2]; }
+            return { meta: { changes: lic ? 1 : 0 } };
+          }
           if (sql.includes("INSERT INTO sites")) {
+            // Atomic cap form: INSERT .. SELECT .. WHERE count < cap.
+            // args: hash, url, host, tokenHash, created, hash, cap.
+            const active = db.sites.filter((s) => s.license_hash === args[5] && s.active === 1).length;
+            if (active >= args[6]) return { meta: { changes: 0 } };
             const row = { id: db.nextSite++, license_hash: args[0], site_url: args[1],
               site_host: args[2], evidence_token_hash: args[3], created_at: args[4],
-              last_scan_at: null, active: 1 };
+              last_scan_at: null, active: 1, admin_email: null,
+              drift_alert: 0, drift_message: null, drift_at: null,
+              deactivated_at: null, deactivation_reason: null };
             db.sites.push(row);
             return { meta: { changes: 1, last_row_id: row.id } };
+          }
+          if (sql.includes("UPDATE sites SET site_host")) {
+            const row = db.sites.find((s) => s.id === args[1]);
+            if (row) row.site_host = args[0];
+            return { meta: { changes: row ? 1 : 0 } };
+          }
+          if (sql.includes("UPDATE sites SET active = 1")) {
+            const row = db.sites.find((s) => s.id === args[0]);
+            const active = db.sites.filter((s) => s.license_hash === args[1] && s.active === 1).length;
+            if (!row || active >= args[2]) return { meta: { changes: 0 } };
+            row.active = 1; row.deactivated_at = null; row.deactivation_reason = null;
+            return { meta: { changes: 1 } };
+          }
+          if (sql.includes("UPDATE sites SET active = 0, deactivated_at")) {
+            const reason = args[1];
+            const n = deactivateWhere(sql, args.slice(2));
+            for (const s of db.sites) if (s.active === 0 && !s.deactivation_reason) {
+              s.deactivated_at = args[0]; s.deactivation_reason = reason;
+            }
+            return { meta: { changes: n } };
+          }
+          if (sql.includes("UPDATE sites SET active = 0")) {
+            return { meta: { changes: deactivateWhere(sql, args) } };
           }
           if (sql.includes("UPDATE sites SET evidence_token_hash")) {
             const row = db.sites.find((s) => s.id === args[2]);
             if (row) { row.evidence_token_hash = args[0]; row.site_url = args[1]; }
             return { meta: { changes: row ? 1 : 0 } };
           }
-          if (sql.includes("INSERT INTO scans")) {
-            db.scans.push({ id: db.nextScan++, site_id: args[0], scanned_at: args[1],
-              score: args[2], coverage_percent: args[3], final_url: args[4],
-              findings_json: args[5], limitations_json: args[6] });
+          if (sql.includes("UPDATE sites SET admin_email")) {
+            const row = db.sites.find((s) => s.id === args[1]);
+            if (row) row.admin_email = args[0];
+            return { meta: { changes: row ? 1 : 0 } };
+          }
+          if (sql.includes("UPDATE sites SET last_scan_at = ?, drift_alert")) {
+            const row = db.sites.find((s) => s.id === args[4]);
+            if (row) { row.last_scan_at = args[0]; row.drift_alert = args[1];
+              row.drift_message = args[2]; row.drift_at = args[3]; }
             return { meta: { changes: 1 } };
           }
           if (sql.includes("UPDATE sites SET last_scan_at")) {
             const row = db.sites.find((s) => s.id === args[1]);
             if (row) row.last_scan_at = args[0];
+            return { meta: { changes: 1 } };
+          }
+          if (sql.includes("INSERT INTO scans")) {
+            db.scans.push({ id: db.nextScan++, site_id: args[0], scanned_at: args[1],
+              score: args[2], coverage_percent: args[3], final_url: args[4],
+              findings_json: args[5], limitations_json: args[6] });
             return { meta: { changes: 1 } };
           }
           if (sql.includes("INSERT OR IGNORE INTO webhook_events")) {
@@ -330,20 +424,35 @@ function fakeDb() {
           throw new Error("fakeDb run: " + sql);
         },
         async first() {
+          if (sql.includes("INSERT INTO rate_counters")) {
+            const prev = db.rateCounters.get(args[0]);
+            const row = prev || { counter_key: args[0], bucket: args[1], count: 0, window_end: args[2] };
+            row.count += 1;
+            db.rateCounters.set(args[0], row);
+            return { count: row.count };
+          }
           if (sql.includes("COUNT(*)")) {
             return { n: db.sites.filter((s) => s.license_hash === args[0] && s.active === 1).length };
           }
-          if (sql.includes("FROM sites WHERE license_hash")) {
-            return db.sites.find((s) => s.license_hash === args[0] && s.site_host === args[1]) || null;
-          }
           if (sql.includes("evidence_token_hash = ?")) {
             const site = db.sites.find((s) => s.evidence_token_hash === args[0]);
-            if (!site) return null;
-            return { ...site, tier: db.licenses.get(site.license_hash)?.tier };
+            return site ? enrich(site) : null;
+          }
+          if (sql.includes("WHERE s.id = ?")) {
+            const site = db.sites.find((s) => s.id === args[0]);
+            return site ? enrich(site) : null;
+          }
+          if (sql.includes("s.license_hash = ? AND s.site_host = ?")) {
+            const site = db.sites.find((s) => s.license_hash === args[0] && s.site_host === args[1]);
+            return site ? enrich(site) : null;
+          }
+          if (sql.includes("FROM sites WHERE license_hash")) {
+            return db.sites.find((s) => s.license_hash === args[0] && s.site_host === args[1] &&
+              (!sql.includes("active = 1") || s.active === 1)) || null;
           }
           if (sql.includes("FROM scans")) {
             const rows = db.scans.filter((s) => s.site_id === args[0])
-              .sort((a, b) => b.scanned_at.localeCompare(a.scanned_at));
+              .sort((a, b) => b.scanned_at.localeCompare(a.scanned_at) || b.id - a.id);
             return rows[0] || null;
           }
           throw new Error("fakeDb first: " + sql);
@@ -351,7 +460,25 @@ function fakeDb() {
         async all() {
           if (sql.includes("FROM scans")) {
             return { results: db.scans.filter((s) => s.site_id === args[0])
-              .sort((a, b) => b.scanned_at.localeCompare(a.scanned_at)).slice(0, 52) };
+              .sort((a, b) => b.scanned_at.localeCompare(a.scanned_at) || b.id - a.id).slice(0, 52) };
+          }
+          if (sql.includes("SELECT license_hash FROM licenses WHERE")) {
+            const clauseTypes = [...sql.matchAll(/(customer_id = \?|LOWER\(customer_email\) = \?|subscription_id = \?|polar_license_id = \?)/g)]
+              .map((m) => m[1]);
+            const field = { "customer_id = ?": "customer_id",
+              "LOWER(customer_email) = ?": "customer_email",
+              "subscription_id = ?": "subscription_id",
+              "polar_license_id = ?": "polar_license_id" };
+            const results = [...db.licenses.values()].filter((lic) =>
+              clauseTypes.some((c, i) => {
+                const v = lic[field[c]];
+                return v != null && String(v).toLowerCase() === String(args[i]).toLowerCase();
+              })).map((lic) => ({ license_hash: lic.license_hash }));
+            return { results };
+          }
+          if (sql.includes("FROM sites s LEFT JOIN licenses")) {
+            return { results: db.sites.filter((s) => s.active === 1)
+              .slice(0, args[0]).map(enrich) };
           }
           if (sql.includes("FROM sites WHERE active")) {
             return { results: db.sites.filter((s) => s.active === 1).slice(0, args[0]) };
@@ -365,18 +492,30 @@ function fakeDb() {
 }
 
 let polarResponse = { status: "granted", benefit_id: "ben_store", expires_at: null };
+let polarLicenseResponse = null;      // GET /v1/license-keys/:id
+let polarSubscriptionResponse = null; // GET /v1/subscriptions/:id
+let siteHtml = GOOD;
+let postmarkCalls = [];
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
   if (u.includes("api.polar.sh")) {
-    return new Response(JSON.stringify(polarResponse), {
-      status: polarResponse.__httpStatus || 200,
+    const body = u.includes("/license-keys/validate") ? polarResponse
+      : u.includes("/license-keys/") ? (polarLicenseResponse || polarResponse)
+      : u.includes("/subscriptions/") ? (polarSubscriptionResponse || { status: "active" })
+      : polarResponse;
+    return new Response(JSON.stringify(body), {
+      status: body.__httpStatus || 200,
       headers: { "Content-Type": "application/json" },
     });
   }
+  if (u.includes("api.postmarkapp.com")) {
+    postmarkCalls.push({ headers: init.headers || {}, body: JSON.parse(init.body || "{}") });
+    return new Response(JSON.stringify({ MessageID: "pm-test" }), { status: 200 });
+  }
   if (u.includes("api.telegram.org")) return new Response("{}", { status: 200 });
-  // Any scanned site serves the GOOD fixture.
-  return new Response(GOOD, { status: 200, headers: { "Content-Type": "text/html" } });
+  // Any scanned site serves the current fixture.
+  return new Response(siteHtml, { status: 200, headers: { "Content-Type": "text/html" } });
 };
 
 const polarEnv = (db) => ({
@@ -409,6 +548,8 @@ await test("GET / landing: pilot mailto only, no buy links, trust fixes", async 
   assert.match(html, /--btn:#2563EB/); // dark-mode button bg passes AA with white text
   assert.match(html, /\/terms/); assert.match(html, /\/privacy/); assert.match(html, /\/refunds/);
   assert.match(html, /application\/ld\+json/);
+  assert.ok(!/white-label|statement version|findings, fixes/i.test(html), "evidence overclaim trimmed");
+  assert.match(html, /property="og:image" content="https:\/\/accessproof\.example\/og\.svg"/);
   assert.match(html, /Not legal advice or a legal audit/);
   assert.ok(!/compliant|violates/i.test(html));
   assert.match(res.headers.get("content-security-policy"), /script-src 'nonce-/);
@@ -509,7 +650,11 @@ await test("scan rate limit: 11th scan from one IP in an hour is 429", async () 
 await test("license: not_configured, unknown benefit and empty status are invalid", async () => {
   const unconfigured = await handleRequest(jsonPost("/api/license/validate",
     { license_key: "K", site_url: "https://shop.example/" }), {});
-  assert.deepEqual(await unconfigured.json(), { valid: false, reason: "not_configured", tier: null });
+  const unconfiguredBody = await unconfigured.json();
+  assert.equal(unconfiguredBody.valid, false);
+  assert.equal(unconfiguredBody.reason, "not_configured");
+  assert.equal(unconfiguredBody.tier, null);
+  assert.match(unconfiguredBody.message, /not configured/);
 
   polarResponse = { status: "granted", benefit_id: "ben_unknown", expires_at: null };
   const unknown = await (await handleRequest(jsonPost("/api/license/validate",
@@ -643,6 +788,351 @@ await test("webhook: unsigned 401, signed 200, replay duplicate, malformed secre
 });
 await test("404 for unknown routes", async () => {
   assert.equal((await handleRequest(req("/nope"), {})).status, 404);
+});
+
+
+/* ---------- round 2: H4 linear stripNoise ---------- */
+await test("H4: comment/svg/script/tiny-block floods are linear (<200ms each)", () => {
+  analyzeHtml(GOOD, "https://example.com/"); // warm up JIT
+  const cases = [
+    "<html lang=\"en\"><head><title>Long enough title</title></head><body><h1>x</h1>" +
+      "<!-- x -->".repeat(20000) + "</body></html>",   // was ~9.6 s
+    "<!---->".repeat(25000),                            // was ~12.4 s
+    "<svg></svg>".repeat(10000),                        // was ~3.6 s
+    "<script></script>".repeat(10000),                  // was ~4.6 s
+    "<p>x</p>".repeat(20000),                           // many tiny blocks
+    "<div><span>x</span></div>".repeat(10000),
+    ("<style>.a{}</style><noscript>x</noscript><template>y</template>").repeat(3000),
+    "<html lang=\"en\"><head><title>Long enough title</title></head><body><h1>x</h1>" +
+      "<!-- x -->".repeat(5000) + "<img src=\"/a.jpg\" alt=\"Red widget front view\"></body></html>",
+  ];
+  for (const html of cases) {
+    const t0 = Date.now();
+    const r = analyzeHtml(html, "https://example.com/");
+    const ms = Date.now() - t0;
+    assert.ok(ms < 200, "took " + ms + "ms for " + html.slice(0, 30));
+    assert.ok(r.score >= 0 && r.score <= 100);
+  }
+});
+
+/* ---------- round 2: M1 score gaming ---------- */
+await test("M1: all-decorative images leave alt unsampled and cap the score", () => {
+  const imgs = Array.from({ length: 50 }, (_, i) =>
+    `<img src="/p${i}.jpg" alt="" role="presentation">`).join("");
+  const r = analyzeHtml(`<html lang="en"><head><title>Example Store Widgets</title>
+    <meta name="description" content="Quality widgets shipped across Europe with care.">
+    <meta name="viewport" content="width=device-width"></head>
+    <body><h1>Widgets</h1>${imgs}
+    <form><label for="e">Email</label><input id="e" type="email"></form>
+    <a href="/accessibility-statement">Accessibility statement</a></body></html>`,
+    "https://example.com/");
+  const alt = r.findings.find((f) => f.id === "alt");
+  assert.equal(alt.status, "info");
+  assert.match(alt.detail, /all empty and marked decorative/);
+  assert.equal(r.coverage.images_all_decorative, true);
+  assert.equal(r.coverage.coverage_percent, 70);
+  assert.ok(r.score <= 90, "score " + r.score);
+  assert.ok(r.limitations.some((l) => /marked decorative/.test(l)));
+});
+await test("M1: suffix-numbered near-duplicate alt counts as duplicate", () => {
+  const imgs = Array.from({ length: 50 }, (_, i) =>
+    `<img src="/p${i}.jpg" alt="Red widget ${i}">`).join("");
+  const r = analyzeHtml(`<html lang="en"><head><title>Example Store Widgets</title></head>
+    <body><h1>Widgets</h1>${imgs}</body></html>`, "https://example.com/");
+  const alt = r.findings.find((f) => f.id === "alt");
+  assert.equal(alt.status, "fail");
+  assert.match(alt.detail, /near-duplicate/);
+  assert.ok(alt.earned < 2, "earned " + alt.earned);
+});
+await test("M1: badge is coverage-capped below 75% coverage / no images", async () => {
+  const env = polarEnv();
+  siteHtml = `<!doctype html><html lang="en"><head><title>Example Store Widgets</title>
+    <meta name="description" content="Quality widgets shipped across Europe with care.">
+    <meta name="viewport" content="width=device-width"></head>
+    <body><h1>Widgets</h1>
+    <form><label for="e">Email</label><input id="e" type="email"></form>
+    <a href="/accessibility-statement">Accessibility statement</a></body></html>`;
+  const res = await handleRequest(jsonPost("/api/scan", { url: "https://noimg.example/" },
+    { Origin: "https://accessproof.example" }), env);
+  const data = await res.json();
+  assert.equal(data.coverage.coverage_percent, 70);
+  assert.equal(data.coverage.images_sampled, 0);
+  assert.ok(data.score > 70, "score " + data.score);
+  assert.equal(data.badge_score, 70);
+  assert.equal(data.badge_capped, true);
+  assert.match(data.badge_url, /score=70&/);
+  const badge = await handleRequest(req(data.badge_url), env);
+  assert.equal(badge.status, 200);
+  assert.match(await badge.text(), /70\/100/);
+  siteHtml = GOOD;
+  const full = await (await handleRequest(jsonPost("/api/scan",
+    { url: "https://fullcov.example/" }, { Origin: "https://accessproof.example" }), env)).json();
+  assert.equal(full.badge_score, 100);
+  assert.equal(full.badge_capped, false);
+});
+
+/* ---------- round 2: M5 HEAD / og / sample note ---------- */
+await test("M5: HEAD on landing/legal/meta routes, /og.svg share card", async () => {
+  for (const path of ["/", "/terms", "/privacy", "/refunds", "/health",
+      "/llms.txt", "/robots.txt", "/sitemap.xml", "/favicon.ico",
+      "/og.svg", "/evidence/sample"]) {
+    const res = await handleRequest(req(path, { method: "HEAD" }), {});
+    assert.equal(res.status, 200, path);
+    assert.equal(await res.text(), "", path + " HEAD body must be empty");
+  }
+  const og = await handleRequest(req("/og.svg"), {});
+  assert.match(og.headers.get("content-type"), /image\/svg\+xml/);
+  assert.match(await og.text(), /AccessProof/);
+  assert.equal((await handleRequest(req("/nope", { method: "HEAD" }), {})).status, 404);
+  const sample = await (await handleRequest(req("/evidence/sample"), {})).text();
+  assert.match(sample, /refreshed periodically/);
+  assert.match(sample, /dated findings, coverage and scan history/);
+});
+
+/* ---------- round 2: M3 www identity, atomic cap, distinct reasons ---------- */
+await test("M3: www and apex are one store; cap errors keep distinct reason+message", async () => {
+  const db = fakeDb();
+  polarResponse = { status: "granted", benefit_id: "ben_store", expires_at: null };
+  const www = await (await handleRequest(jsonPost("/api/license/validate",
+    { license_key: "WWW-KEY", site_url: "https://www.one.example/" }), polarEnv(db))).json();
+  assert.equal(www.valid, true);
+  const apex = await (await handleRequest(jsonPost("/api/license/validate",
+    { license_key: "WWW-KEY", site_url: "https://one.example/" }), polarEnv(db))).json();
+  assert.equal(apex.valid, true, "apex must match the www registration");
+  assert.equal(db.sites.length, 1);
+  const overCap = await handleRequest(jsonPost("/api/site/register",
+    { license_key: "WWW-KEY", site_url: "https://two.example/" }), polarEnv(db));
+  assert.equal(overCap.status, 403);
+  const overCapBody = await overCap.json();
+  assert.equal(overCapBody.error, "activation_limit_reached");
+  assert.equal(overCapBody.reason, "activation_limit_reached");
+  assert.match(overCapBody.message, /www\.example\.com and example\.com count as the same store/);
+  polarResponse = { status: "granted", benefit_id: "ben_nope", expires_at: null };
+  const unknown = await (await handleRequest(jsonPost("/api/site/register",
+    { license_key: "WWW-KEY", site_url: "https://one.example/" }), polarEnv(db))).json();
+  assert.equal(unknown.reason, "unknown_benefit");
+  assert.match(unknown.message, /does not recognise/);
+});
+await test("M3: parallel activations cannot exceed the Store cap", async () => {
+  const db = fakeDb();
+  polarResponse = { status: "granted", benefit_id: "ben_store", expires_at: null };
+  const [a, b] = await Promise.all([
+    handleRequest(jsonPost("/api/license/validate",
+      { license_key: "RACE-KEY", site_url: "https://a.example/" }), polarEnv(db))
+      .then((r) => r.json()),
+    handleRequest(jsonPost("/api/license/validate",
+      { license_key: "RACE-KEY", site_url: "https://b.example/" }), polarEnv(db))
+      .then((r) => r.json()),
+  ]);
+  assert.equal([a, b].filter((r) => r.valid).length, 1);
+  assert.equal([a, b].find((r) => !r.valid).reason, "activation_limit_reached");
+  assert.equal(db.sites.filter((s) => s.active === 1).length, 1);
+});
+
+/* ---------- round 2: M2 D1 rate counters ---------- */
+await test("M2: D1-backed scan counters limit per IP hash and per target host", async () => {
+  const db = fakeDb();
+  const env = polarEnv(db);
+  const sha = async (t) => [...new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t)))]
+    .map((x) => x.toString(16).padStart(2, "0")).join("");
+  const windowKey = Math.floor(Date.now() / 3600000);
+  const ipId = (await sha("scan:198.51.100.7")).slice(0, 32);
+  db.rateCounters.set("scan/" + ipId + "/" + windowKey,
+    { counter_key: "scan/" + ipId + "/" + windowKey, bucket: "scan", count: 10, window_end: (windowKey + 1) * 3600 });
+  const ipLimited = await handleRequest(req("/api/scan", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://accessproof.example",
+      "cf-connecting-ip": "198.51.100.7" },
+    body: JSON.stringify({ url: "https://fresh.example/" }),
+  }), env);
+  assert.equal(ipLimited.status, 429, "seeded D1 IP counter must limit a fresh isolate caller");
+  const hostId = (await sha("scan-host:target.example")).slice(0, 32);
+  db.rateCounters.set("scan-host/" + hostId + "/" + windowKey,
+    { counter_key: "scan-host/" + hostId + "/" + windowKey, bucket: "scan-host", count: 15, window_end: (windowKey + 1) * 3600 });
+  const hostLimited = await handleRequest(jsonPost("/api/scan",
+    { url: "https://www.target.example/" }, { Origin: "https://accessproof.example" }), env);
+  assert.equal(hostLimited.status, 429, "seeded D1 host counter must limit (www stripped)");
+  const okScan = await handleRequest(jsonPost("/api/scan",
+    { url: "https://other.example/" }, { Origin: "https://accessproof.example" }), env);
+  assert.equal(okScan.status, 200);
+  assert.ok(db.rateCounters.size >= 3, "counters persisted in D1");
+});
+
+/* ---------- round 2: H2 drift email + status + admin_email ---------- */
+await test("H2: register stores admin_email; drift persists, emails via Postmark, status reports it", async () => {
+  const db = fakeDb();
+  const env = { ...polarEnv(db), POSTMARK_TOKEN: "pm-test-token" };
+  polarResponse = { status: "granted", benefit_id: "ben_store", expires_at: null,
+    id: "lic_1", customer: { id: "cus_1", email: "owner@shop.example" } };
+  polarLicenseResponse = null;
+  postmarkCalls = [];
+  siteHtml = GOOD;
+  const reg = await (await handleRequest(jsonPost("/api/site/register",
+    { license_key: "DRIFT-KEY", site_url: "https://shop.example/",
+      admin_email: "Admin@Shop.example" }), env)).json();
+  assert.equal(reg.ok, true);
+  assert.equal(reg.admin_email_stored, true);
+  assert.equal(db.sites[0].admin_email, "admin@shop.example");
+  const badEmail = await handleRequest(jsonPost("/api/site/register",
+    { license_key: "DRIFT-KEY", site_url: "https://shop.example/", admin_email: "nope" }), env);
+  assert.equal(badEmail.status, 400);
+  await handleRequest(jsonPost("/api/site/scan-now",
+    { license_key: "DRIFT-KEY", site_url: "https://shop.example/" }), env);
+  siteHtml = BAD;
+  const driftScan = await (await handleRequest(jsonPost("/api/site/scan-now",
+    { license_key: "DRIFT-KEY", site_url: "https://shop.example/" }), env)).json();
+  assert.equal(driftScan.drift.alert, true);
+  assert.equal(driftScan.drift.email.sent, true);
+  assert.equal(postmarkCalls.length, 1);
+  assert.equal(postmarkCalls[0].body.To, "admin@shop.example");
+  assert.equal(postmarkCalls[0].body.From, "hi@omnilert.tech");
+  assert.equal(postmarkCalls[0].headers["X-Postmark-Server-Token"], "pm-test-token");
+  assert.equal(db.sites[0].drift_alert, 1);
+  assert.match(db.sites[0].drift_message, /Baseline score 100 ->/);
+  const status = await (await handleRequest(req(
+    "/api/site/status?license_key=DRIFT-KEY&site_url=" +
+    encodeURIComponent("https://www.shop.example/")), env)).json();
+  assert.equal(status.ok, true);
+  assert.equal(status.active, true);
+  assert.equal(status.last_score, driftScan.score);
+  assert.equal(status.drift_alert, true);
+  assert.match(status.drift_message, /Baseline score/);
+  assert.equal(status.evidence_url, reg.evidence_url);
+  // Re-registering returns the same evidence link (no silent rotation).
+  const reg2 = await (await handleRequest(jsonPost("/api/site/register",
+    { license_key: "DRIFT-KEY", site_url: "https://shop.example/" }), env)).json();
+  assert.equal(reg2.evidence_url, reg.evidence_url);
+  // A clean scan clears the persisted drift flag.
+  siteHtml = GOOD;
+  await handleRequest(jsonPost("/api/site/scan-now",
+    { license_key: "DRIFT-KEY", site_url: "https://shop.example/" }), env);
+  const status2 = await (await handleRequest(jsonPost("/api/site/status",
+    { license_key: "DRIFT-KEY", site_url: "https://shop.example/" }), env)).json();
+  assert.equal(status2.drift_alert, false);
+  assert.equal(status2.last_score, 100);
+});
+await test("H2: without POSTMARK_TOKEN drift email is skipped, never faked", async () => {
+  const db = fakeDb();
+  const env = polarEnv(db);
+  polarResponse = { status: "granted", benefit_id: "ben_store", expires_at: null };
+  postmarkCalls = [];
+  siteHtml = GOOD;
+  await handleRequest(jsonPost("/api/site/register",
+    { license_key: "NOPM-KEY", site_url: "https://shop.example/",
+      admin_email: "admin@shop.example" }), env);
+  await handleRequest(jsonPost("/api/site/scan-now",
+    { license_key: "NOPM-KEY", site_url: "https://shop.example/" }), env);
+  siteHtml = BAD;
+  const driftScan = await (await handleRequest(jsonPost("/api/site/scan-now",
+    { license_key: "NOPM-KEY", site_url: "https://shop.example/" }), env)).json();
+  assert.equal(driftScan.drift.alert, true);
+  assert.equal(driftScan.drift.email.sent, false);
+  assert.equal(driftScan.drift.email.skipped, "postmark_not_configured");
+  assert.equal(postmarkCalls.length, 0);
+  siteHtml = GOOD;
+});
+
+/* ---------- round 2: H5 rescan re-validation + deactivation ---------- */
+await test("H5: rescan-all re-validates and deactivates revoked/expired licenses", async () => {
+  const db = fakeDb();
+  const env = { ...polarEnv(db), INTERNAL_RESCAN_SECRET: "internal-test-secret" };
+  polarResponse = { status: "granted", benefit_id: "ben_store", expires_at: null,
+    id: "lic_rev", customer: { id: "cus_rev", email: "rev@shop.example" } };
+  siteHtml = GOOD;
+  const reg = await (await handleRequest(jsonPost("/api/site/register",
+    { license_key: "REV-KEY", site_url: "https://rev.example/" }), env)).json();
+  polarLicenseResponse = { status: "granted", benefit_id: "ben_store", expires_at: null };
+  const okRescan = await (await handleRequest(jsonPost("/api/internal/rescan-all", {},
+    { Authorization: "Bearer internal-test-secret" }), env)).json();
+  assert.equal(okRescan.scanned, 1);
+  assert.equal(okRescan.results[0].revalidation, "valid");
+  polarLicenseResponse = { status: "revoked", benefit_id: "ben_store", expires_at: null };
+  const revoked = await (await handleRequest(jsonPost("/api/internal/rescan-all", {},
+    { Authorization: "Bearer internal-test-secret" }), env)).json();
+  assert.equal(revoked.scanned, 0);
+  assert.equal(revoked.deactivated.length, 1);
+  assert.equal(db.sites[0].active, 0);
+  assert.equal(db.sites[0].deactivation_reason, "revoked");
+  // Evidence page stays readable after deactivation (Terms).
+  const token = reg.evidence_url.split("/evidence/")[1];
+  assert.equal((await handleRequest(req("/evidence/" + token), env)).status, 200);
+  const status = await (await handleRequest(jsonPost("/api/site/status",
+    { license_key: "REV-KEY", site_url: "https://rev.example/" }), env)).json();
+  assert.equal(status.active, false);
+  polarLicenseResponse = null;
+
+  const db2 = fakeDb();
+  const env2 = { ...polarEnv(db2), INTERNAL_RESCAN_SECRET: "internal-test-secret" };
+  polarResponse = { status: "granted", benefit_id: "ben_store", expires_at: null, id: "lic_exp" };
+  await handleRequest(jsonPost("/api/site/register",
+    { license_key: "EXP-KEY", site_url: "https://exp.example/" }), env2);
+  polarLicenseResponse = { status: "granted", benefit_id: "ben_store",
+    expires_at: "2020-01-01T00:00:00Z" };
+  const expired = await (await handleRequest(jsonPost("/api/internal/rescan-all", {},
+    { Authorization: "Bearer internal-test-secret" }), env2)).json();
+  assert.equal(expired.scanned, 0);
+  assert.equal(db2.sites[0].active, 0);
+  assert.equal(db2.sites[0].deactivation_reason, "expired");
+  polarLicenseResponse = null;
+});
+await test("H5: tier downgrade deactivates excess sites on rescan", async () => {
+  const db = fakeDb();
+  const env = { ...polarEnv(db), INTERNAL_RESCAN_SECRET: "internal-test-secret" };
+  polarResponse = { status: "granted", benefit_id: "ben_agency", expires_at: null, id: "lic_down" };
+  siteHtml = GOOD;
+  await handleRequest(jsonPost("/api/site/register",
+    { license_key: "DOWN-KEY", site_url: "https://one.example/" }), env);
+  await handleRequest(jsonPost("/api/license/validate",
+    { license_key: "DOWN-KEY", site_url: "https://two.example/" }), env);
+  assert.equal(db.sites.filter((s) => s.active === 1).length, 2);
+  polarLicenseResponse = { status: "granted", benefit_id: "ben_store", expires_at: null };
+  const rescan = await (await handleRequest(jsonPost("/api/internal/rescan-all", {},
+    { Authorization: "Bearer internal-test-secret" }), env)).json();
+  assert.equal(rescan.scanned, 1);
+  assert.equal(db.sites.filter((s) => s.active === 1).length, 1);
+  assert.ok(rescan.deactivated.some((d) => d.reason === "tier_downgrade_over_cap"));
+  polarLicenseResponse = null;
+});
+await test("H5: cancellation/refund webhooks deactivate matched sites only", async () => {
+  const secretB64 = btoa("webhook-test-secret-material-01234");
+  const send = async (env, id, type, data) => {
+    const body = JSON.stringify({ type, data });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = await signStandard(secretB64, id, ts, body);
+    return handleRequest(req("/webhooks/polar", {
+      method: "POST", body,
+      headers: { "webhook-id": id, "webhook-timestamp": ts, "webhook-signature": "v1," + sig },
+    }), env);
+  };
+  const db = fakeDb();
+  const env = { ...polarEnv(db), POLAR_WEBHOOK_SECRET: "whsec_" + secretB64 };
+  polarResponse = { status: "granted", benefit_id: "ben_store", expires_at: null,
+    id: "lic_w", subscription_id: "sub_w",
+    customer: { id: "cus_w", email: "w@shop.example" } };
+  await handleRequest(jsonPost("/api/site/register",
+    { license_key: "WH-KEY", site_url: "https://wh.example/" }), env);
+  const unmatched = await (await send(env, "msg_unmatched", "subscription.canceled",
+    { id: "sub_other", customer: { id: "cus_other", email: "other@shop.example" } })).json();
+  assert.equal(unmatched.deactivated, 0);
+  assert.equal(db.sites[0].active, 1);
+  const canceled = await (await send(env, "msg_cancel", "subscription.canceled",
+    { id: "sub_w", customer: { id: "cus_w", email: "w@shop.example" } })).json();
+  assert.equal(canceled.deactivated, 1);
+  assert.equal(db.sites[0].active, 0);
+  assert.equal(db.sites[0].deactivation_reason, "subscription_canceled");
+
+  const db2 = fakeDb();
+  const env2 = { ...polarEnv(db2), POLAR_WEBHOOK_SECRET: "whsec_" + secretB64 };
+  polarResponse = { status: "granted", benefit_id: "ben_store", expires_at: null };
+  await handleRequest(jsonPost("/api/site/register",
+    { license_key: "REF-KEY", site_url: "https://ref.example/",
+      admin_email: "ref@shop.example" }), env2);
+  const refunded = await (await send(env2, "msg_refund", "order.refunded",
+    { id: "ord_1", customer: { email: "ref@shop.example" } })).json();
+  assert.equal(refunded.deactivated, 1);
+  assert.equal(db2.sites[0].active, 0);
+  assert.equal(db2.sites[0].deactivation_reason, "order_refunded");
 });
 
 globalThis.fetch = realFetch;

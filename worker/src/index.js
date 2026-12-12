@@ -10,12 +10,12 @@
 // pilot mailto only) until fulfillment passes QA. Do not re-add buy links
 // here; Polar checkout URLs live in STATE.json, not in this file.
 
-export const VERSION = "1.1.0";
+export const VERSION = "1.2.0";
 const SERVICE = "accessproof";
 const CONTACT = "hi@omnilert.tech";
 const ENTITY = "Mehraban Hamavandy (trading as OmniLertLab) · London, United Kingdom";
 const TELEGRAM_CHAT_ID = "-1005765585746";
-const UA = "AccessProof-Grader/1.1 (+https://accessproof.omnilert.tech; " + CONTACT + ")";
+const UA = "AccessProof-Grader/1.2 (+https://accessproof.omnilert.tech; " + CONTACT + ")";
 const PLUGIN_REPO_URL = "https://github.com/omnilertlab/accessproof-woo";
 
 // CPU/memory bounds. Analysed HTML is hard-capped; larger pages are
@@ -258,34 +258,44 @@ const MAX_TAGS = 20000;
 const MAX_ATTRS_LEN = 8192;
 const SAMPLE_CAPS = { anchors: 2000, images: 2000, headings: 1000, fields: 1000, labels: 1000 };
 
+// Single-pass linear stripper. The previous version re-searched all six
+// block openers from the current offset for every block found, which is
+// O(n^2) on pages with many small blocks (20k comments took ~9.6 s).
+// Here the scan only ever moves forward: indexOf("<") advances through
+// the document once, opener checks are constant work at each "<", and
+// the close search scans each removed block's content once. Total O(n).
+const NOISE_BLOCKS = [
+  ["<!--", "-->"], ["<script", "</script"], ["<style", "</style"],
+  ["<noscript", "</noscript"], ["<template", "</template"], ["<svg", "</svg"],
+];
 function stripNoise(html) {
   const lower = html.toLowerCase();
-  const blocks = [
-    ["<!--", "-->"], ["<script", "</script"], ["<style", "</style"],
-    ["<noscript", "</noscript"], ["<template", "</template"], ["<svg", "</svg"],
-  ];
   const parts = [];
-  let i = 0;
+  let segStart = 0; // start of the not-yet-copied kept segment
+  let i = 0;        // scan cursor, only moves forward
   while (i < html.length) {
-    let nextIdx = -1, nextBlock = null;
-    for (const [open, close] of blocks) {
-      const idx = lower.indexOf(open, i);
-      if (idx === -1) continue;
+    const lt = lower.indexOf("<", i);
+    if (lt === -1) break;
+    let block = null;
+    for (const [open, close] of NOISE_BLOCKS) {
+      if (!lower.startsWith(open, lt)) continue;
       // Require a tag boundary so "<scripts>" is not treated as <script>.
-      const after = lower[idx + open.length];
+      const after = lower[lt + open.length];
       if (open !== "<!--" && after && !/[\s>/]/.test(after)) continue;
-      if (nextIdx === -1 || idx < nextIdx) { nextIdx = idx; nextBlock = [open, close]; }
+      block = [open, close];
+      break;
     }
-    if (nextIdx === -1) { parts.push(html.slice(i)); break; }
-    parts.push(html.slice(i, nextIdx), " ");
-    const closeIdx = lower.indexOf(nextBlock[1], nextIdx + nextBlock[0].length);
-    if (closeIdx === -1) break; // unclosed block: drop the rest
+    if (!block) { i = lt + 1; continue; }
+    parts.push(html.slice(segStart, lt), " ");
+    const closeIdx = lower.indexOf(block[1], lt + block[0].length);
+    if (closeIdx === -1) { segStart = html.length; i = html.length; break; } // unclosed: drop rest
     const gt = html.indexOf(">", closeIdx);
     i = gt === -1 ? html.length : gt + 1;
+    segStart = i;
   }
+  if (segStart < html.length) parts.push(html.slice(segStart));
   return parts.join("");
 }
-
 function attr(attrs, name) {
   // (^|\s) anchor so data-alt does not match alt, aria-label not label.
   const m = attrs.match(new RegExp("(?:^|\\s)" + name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))", "i"));
@@ -367,10 +377,13 @@ const STATEMENT_PATH_RE = /^(accessibility|barrierefreiheit|accessibilite|access
 const STATEMENT_PATH_WORD_RE = /(statement|declaration|policy|erklarung|erklärung|verklaring)/i;
 const BLOG_SEGMENTS = new Set(["blog", "news", "article", "articles", "press", "stories", "journal"]);
 
-// A statement link must look like a statement page, not any page that
-// mentions accessibility: /blog/accessibility and /blog/accessibility-tips
-// do not count; /accessibility-statement, /pages/accessibility and a link
-// labelled "Accessibility statement" do.
+// A statement link must point at a statement-like path, not merely be
+// labelled like one: "Accessibility statement" -> /sale fails, as do
+// /blog/accessibility and /accessibility-widget. The target path must
+// contain an accessibility/statement segment (or a recognised
+// equivalent: barrierefreiheit, accessibilite, accesibilidad, ...).
+// /accessibility-statement, /pages/accessibility and
+// /accessibility/statement pass.
 function isStatementLink(href, label, pageUrl) {
   const text = (label || "").trim().toLowerCase();
   const phrase = STATEMENT_PHRASE_RE.test(text);
@@ -380,15 +393,24 @@ function isStatementLink(href, label, pageUrl) {
   try {
     path = new URL(href, pageUrl || "https://example.invalid/").pathname.toLowerCase();
   } catch { return false; }
-  const segments = path.split("/").filter(Boolean).map((s) => {
-    try { return decodeURIComponent(s); } catch { return s; }
+  const segments = path.split("/").filter(Boolean).map((seg) => {
+    try { return decodeURIComponent(seg); } catch { return seg; }
   });
-  const last = segments[segments.length - 1] || "";
-  const bloggy = segments.some((s) => BLOG_SEGMENTS.has(s) || /^\d{4}$/.test(s));
-  const pathMatch = STATEMENT_PATH_RE.test(last);
-  const pathHasStatementWord = pathMatch && STATEMENT_PATH_WORD_RE.test(last);
-  if (bloggy) return pathHasStatementWord && (phrase || exact || pathHasStatementWord);
-  return phrase || (exact && pathMatch) || pathMatch;
+  if (segments.length === 0) return false;
+  const bloggy = segments.some((seg) => BLOG_SEGMENTS.has(seg) || /^\d{4}$/.test(seg));
+  const pathMatch = segments.some((seg) => STATEMENT_PATH_RE.test(seg));
+  const pathHasStatementWord = segments.some((seg) =>
+    STATEMENT_PATH_RE.test(seg) && STATEMENT_PATH_WORD_RE.test(seg));
+  // A bare "statement"/"declaration" segment only counts alongside an
+  // accessibility segment (/accessibility/statement), never alone
+  // (/legal/statement could be anything).
+  const bareStatementSeg = segments.some((seg) =>
+    /^(statement|declaration|policy)(\.html?|\.php)?$/i.test(seg));
+  const pathOk = pathMatch || (bareStatementSeg && pathMatch);
+  if (!pathOk) return false;
+  if (bloggy) return pathHasStatementWord && (phrase || exact);
+  return pathMatch && (phrase || exact || pathHasStatementWord ||
+    segments.some((seg) => STATEMENT_EXACT_LABELS.has(seg.replace(/\.(html?|php)$/i, ""))));
 }
 
 /**
@@ -440,7 +462,12 @@ export function analyzeHtml(html, pageUrl = "", opts = {}) {
   // Image alt coverage. Empty alt counts as missing unless the image is
   // explicitly marked decorative (role="presentation"/"none" or
   // aria-hidden="true"). Duplicated descriptive alt is penalised: only
-  // the first use of each alt text earns credit.
+  // the first use of each alt text earns credit. Near-duplicates that
+  // differ only by a trailing number ("Red widget 0".."Red widget 49",
+  // "Red widget #3", "Red widget (2)") count as duplicates of the same
+  // text. If every sampled image is marked decorative, descriptive alt
+  // was never sampled: the check is reported as info/unsampled (weight
+  // 0, coverage drops, score capped) instead of a free pass.
   const imgTags = tags.filter((t) => t.name === "img");
   const sampledImgs = imgTags.slice(0, SAMPLE_CAPS.images);
   let missingAlt = 0, emptyAlt = 0, decorativeAlt = 0, weakAlt = 0, goodAlt = 0;
@@ -458,7 +485,8 @@ export function analyzeHtml(html, pageUrl = "", opts = {}) {
       weakAlt++;
     } else {
       goodAlt++;
-      const norm = trimmed.toLowerCase().replace(/\s+/g, " ");
+      const norm = trimmed.toLowerCase().replace(/\s+/g, " ")
+        .replace(/[\s\-_#]*\(?\d+\)?\s*$/, "").trim();
       altCounts.set(norm, (altCounts.get(norm) || 0) + 1);
     }
   }
@@ -466,8 +494,15 @@ export function analyzeHtml(html, pageUrl = "", opts = {}) {
   for (const n of altCounts.values()) {
     if (n > 1) { duplicateGroups++; duplicateExcess += n - 1; }
   }
+  const allDecorative = sampledImgs.length > 0 && decorativeAlt === sampledImgs.length;
   if (sampledImgs.length === 0) {
     add("alt", "Image alt text", "info", "No <img> elements were detected on this page, so alt coverage could not be sampled.", 0, 0);
+  } else if (allDecorative) {
+    add("alt", "Image alt text", "info",
+      sampledImgs.length + " images sampled, all empty and marked decorative. " +
+      "Descriptive alt text could not be sampled, so this check is treated as " +
+      "unsampled: coverage is reduced and the score is capped. Whether every " +
+      "image is genuinely decorative needs human review.", 0, 0);
   } else {
     const usable = (goodAlt - duplicateExcess) + decorativeAlt;
     const ratio = usable / sampledImgs.length;
@@ -476,7 +511,7 @@ export function analyzeHtml(html, pageUrl = "", opts = {}) {
       sampledImgs.length + " images sampled" +
       (imgTags.length > sampledImgs.length ? " (of " + imgTags.length + " detected)" : "") + ": " +
       goodAlt + " with descriptive alt" +
-      (duplicateExcess ? ", " + duplicateExcess + " of those duplicate another image's alt (" + duplicateGroups + " duplicated text(s))" : "") +
+      (duplicateExcess ? ", " + duplicateExcess + " of those duplicate or near-duplicate another image's alt (suffix-numbered variants count as duplicates; " + duplicateGroups + " duplicated text(s))" : "") +
       ", " + decorativeAlt + " empty and marked decorative, " + emptyAlt +
       " empty without a decorative marker (counted as missing), " + weakAlt +
       " filename/generic alt, " + missingAlt + " with no alt attribute.",
@@ -584,7 +619,7 @@ export function analyzeHtml(html, pageUrl = "", opts = {}) {
 
   const available = findings.reduce((s, f) => s + f.weight, 0);
   const earnedTotal = findings.reduce((s, f) => s + f.earned, 0);
-  const altSampled = sampledImgs.length > 0;
+  const altSampled = sampledImgs.length > 0 && !allDecorative;
   const labelsSampled = fieldTags.length > 0;
   // Renormalisation cap: unsampled alt/labels can never mint a perfect
   // score. Each unsampled major check caps the score by 10 points.
@@ -600,8 +635,11 @@ export function analyzeHtml(html, pageUrl = "", opts = {}) {
   if (!labelsSampled) {
     limitations.push("No form fields were sampled on this page, so checkout labelling was not assessed and the score is capped at " + scoreCap + ".");
   }
-  if (!altSampled) {
+  if (!altSampled && sampledImgs.length === 0) {
     limitations.push("No images were sampled on this page, so alt-text coverage was not assessed and the score is capped at " + scoreCap + ".");
+  }
+  if (allDecorative) {
+    limitations.push("Every sampled image was marked decorative, so descriptive alt text was not assessed; the alt check is treated as unsampled and the score is capped at " + scoreCap + ".");
   }
   if (truncated) {
     limitations.push("The page HTML exceeded " + Math.round(MAX_HTML_BYTES / 1024) + " KB; only the first part was analysed, so later content was not assessed.");
@@ -615,6 +653,7 @@ export function analyzeHtml(html, pageUrl = "", opts = {}) {
       pages_scanned: 1,
       images_sampled: sampledImgs.length,
       images_detected: imgTags.length,
+      images_all_decorative: allDecorative,
       headings_sampled: headings.length,
       form_fields_sampled: fieldTags.length,
       links_sampled: Math.min(anchorTags.length, SAMPLE_CAPS.anchors),
@@ -733,12 +772,59 @@ async function fetchHtmlGuarded(startUrl) {
   }
 }
 
+/* ---------------- schema migration (degrade gracefully) ----------------
+ * Round-2 columns are added with idempotent ALTERs the first time a
+ * request touches D1 in an isolate. Duplicate-column errors are ignored;
+ * any other failure leaves the old schema in place and callers wrap
+ * optional-column reads/writes in try/catch, so the Worker keeps working
+ * before the parent applies schema.sql to an existing database.
+ */
+const MIGRATION_COLUMNS = [
+  ["licenses", "polar_license_id", "TEXT"],
+  ["licenses", "customer_id", "TEXT"],
+  ["licenses", "customer_email", "TEXT"],
+  ["licenses", "subscription_id", "TEXT"],
+  ["licenses", "license_status", "TEXT"],
+  ["licenses", "last_validated_at", "TEXT"],
+  ["licenses", "deactivated_at", "TEXT"],
+  ["licenses", "deactivation_reason", "TEXT"],
+  ["sites", "admin_email", "TEXT"],
+  ["sites", "drift_alert", "INTEGER NOT NULL DEFAULT 0"],
+  ["sites", "drift_message", "TEXT"],
+  ["sites", "drift_at", "TEXT"],
+  ["sites", "deactivated_at", "TEXT"],
+  ["sites", "deactivation_reason", "TEXT"],
+];
+const schemaReadyFor = new WeakSet();
+async function ensureSchema(env) {
+  if (!env || !env.DB) return false;
+  if (schemaReadyFor.has(env.DB)) return true;
+  try {
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS rate_counters (" +
+      "counter_key TEXT PRIMARY KEY, bucket TEXT NOT NULL, " +
+      "count INTEGER NOT NULL DEFAULT 0, window_end INTEGER NOT NULL)"
+    ).bind().run();
+    for (const [table, column, type] of MIGRATION_COLUMNS) {
+      try {
+        await env.DB.prepare(
+          "ALTER TABLE " + table + " ADD COLUMN " + column + " " + type
+        ).bind().run();
+      } catch { /* duplicate column / old DB: degrade gracefully */ }
+    }
+    schemaReadyFor.add(env.DB);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /* ---------------- rate limiting + scan cache (0 KV) ----------------
- * Cache API counters are per-datacentre and read-modify-write racy, so a
- * determined attacker rotating IPs/colos can exceed the nominal cap.
- * This is abuse damping, not a hard quota (documented in README). When
- * the Cache API is unavailable or errors, an in-isolate memory counter
- * is used instead of failing open.
+ * When D1 is bound, counters live in D1 (rate_counters) with an atomic
+ * INSERT .. ON CONFLICT increment, so limits hold across colos and IP
+ * rotation within a bucket identity. Without D1 (or if D1 errors) the
+ * Cache API counter is the fallback, backed by an in-isolate memory
+ * counter. 0 KV writes either way.
  */
 
 function cacheAvailable() {
@@ -767,6 +853,20 @@ async function rateLimit(request, bucket, limit, opts = {}) {
   const windowKey = Math.floor(Date.now() / (windowSec * 1000));
   const id = (await sha256Hex(bucket + ":" + identity)).slice(0, 32);
   const memKey = bucket + "/" + id + "/" + windowKey;
+  const env = opts.env || null;
+  if (env && env.DB) {
+    try {
+      await ensureSchema(env);
+      const row = await env.DB.prepare(
+        "INSERT INTO rate_counters (counter_key, bucket, count, window_end) VALUES (?, ?, 1, ?) " +
+        "ON CONFLICT(counter_key) DO UPDATE SET count = count + 1 RETURNING count"
+      ).bind(memKey, bucket, (windowKey + 1) * windowSec).first();
+      const count = row ? Number(row.count) : NaN;
+      if (Number.isFinite(count)) {
+        return { allowed: count <= limit, remaining: Math.max(0, limit - count), backend: "d1" };
+      }
+    } catch { /* fall through to Cache API / memory */ }
+  }
   if (!cacheAvailable()) return memoryRateLimit(memKey, limit, windowSec);
   const key = new Request("https://ratelimit.accessproof.internal/" + memKey);
   try {
@@ -916,16 +1016,29 @@ export async function signBadgeParams(env, { score, date, host, cov }) {
   return bytesToB64Url(await hmacBytes(enc.encode(env.BADGE_SECRET), payload));
 }
 
-async function signedBadgeUrl(env, result, finalUrl) {
+// A signed badge carries the full score only when the scan actually
+// sampled enough of the page: coverage >= 75% AND at least one image
+// sampled. Below that bar the badge is still signed (so it cannot be
+// forged) but shows a coverage-capped score — min(score, coverage) —
+// so a thinly-sampled page cannot circulate a screenshot-ready 90/100.
+async function signedBadge(env, result, finalUrl) {
   if (!env || !env.BADGE_SECRET) return null;
   let host = "";
   try { host = new URL(finalUrl).hostname.toLowerCase(); } catch { return null; }
   const date = new Date().toISOString().slice(0, 10);
   const cov = result.coverage ? result.coverage.coverage_percent : 0;
-  const sig = await signBadgeParams(env, { score: result.score, date, host, cov });
+  const imagesSampled = result.coverage ? result.coverage.images_sampled : 0;
+  const full = cov >= 75 && imagesSampled > 0;
+  const badgeScore = full ? result.score : Math.min(result.score, cov);
+  const sig = await signBadgeParams(env, { score: badgeScore, date, host, cov });
   if (!sig) return null;
-  return "/badge.svg?score=" + result.score + "&date=" + date +
-    "&host=" + encodeURIComponent(host) + "&cov=" + cov + "&sig=" + sig;
+  return {
+    url: "/badge.svg?score=" + badgeScore + "&date=" + date +
+      "&host=" + encodeURIComponent(host) + "&cov=" + cov + "&sig=" + sig,
+    score: badgeScore,
+    capped: !full && badgeScore < result.score,
+    full_coverage: full,
+  };
 }
 
 export function badgeSvg(scoreRaw, dateRaw, hostRaw = "", covRaw = 100) {
@@ -955,6 +1068,17 @@ export function badgeSvg(scoreRaw, dateRaw, hostRaw = "", covRaw = 100) {
 }
 
 const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="11" fill="#0B0D12"/><path d="M24 7 L37 12 V23 C37 32 31.5 38 24 40 C16.5 38 11 32 11 23 V12 Z" fill="none" stroke="#FFFFFF" stroke-width="3"/><path d="M17.5 24.5 L22 29 L31 19.5" fill="none" stroke="#2DD4BF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+// 1200x630 share card served at /og.svg (og:image). Shield mark +
+// wordmark only — no score, no claim a screenshot could over-read.
+const OG_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="AccessProof for WooCommerce">
+<rect width="1200" height="630" fill="#0B0D12"/>
+<g transform="translate(90,165) scale(1.17)"><rect width="256" height="256" rx="57.6" fill="#12151C"/><path fill-rule="evenodd" fill="#FFFFFF" d="M56 168 L56 124 A72 72 0 0 1 200 124 L200 168 L172 208 L128 184 L84 208 Z M84 176 L84 124 A44 44 0 0 1 172 124 L172 176 L128 152 Z"/><path d="M105 133 L122 150 L153 110" fill="none" stroke="#2F7DFF" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="460" y="290" font-family="Verdana,Geneva,sans-serif" font-size="72" font-weight="bold" fill="#FFFFFF">AccessProof</text>
+<text x="462" y="348" font-family="Verdana,Geneva,sans-serif" font-size="34" fill="#9AA3B2">for WooCommerce</text>
+<text x="462" y="420" font-family="Verdana,Geneva,sans-serif" font-size="28" fill="#F4F2EC">Accessibility baseline evidence, with dates.</text>
+<text x="462" y="466" font-family="Verdana,Geneva,sans-serif" font-size="22" fill="#9AA3B2">Continuous technical baseline monitoring. Not legal advice or a legal audit.</text>
+</svg>`;
 
 /* ---------------- landing + legal pages ---------------- */
 
@@ -1098,7 +1222,7 @@ function landingHtml(origin, nonce) {
         mainEntity: [
           { "@type": "Question", name: "What does the free grader check?", acceptedAnswer: { "@type": "Answer", text: "One page, fetched as static HTML: accessibility-statement link presence, image alt-text coverage, heading order, form label basics, page language, and title/meta basics. Findings are reported as detected or not detected, with coverage and limitations. The score is capped when alt text or form labels could not be sampled on the page." } },
           { "@type": "Question", name: "Does AccessProof certify my store?", acceptedAnswer: { "@type": "Answer", text: "No. AccessProof is continuous technical baseline monitoring and dated evidence. It is not legal advice or a legal audit, and no automated check can assess keyboard flow, contrast in context, or screen-reader experience." } },
-          { "@type": "Question", name: "What does the paid plan add?", acceptedAnswer: { "@type": "Answer", text: "Weekly re-scans, drift alerts when new products or images break your baseline, and a dated evidence pack: findings, fixes, statement version, scan history and manual-review items." } },
+          { "@type": "Question", name: "What does the paid plan add?", acceptedAnswer: { "@type": "Answer", text: "Weekly re-scans, drift alerts when new products or images break your baseline, and a dated evidence pack containing findings, coverage, scan history and manual-review items." } },
         ],
       },
     ],
@@ -1116,7 +1240,11 @@ function landingHtml(origin, nonce) {
 <meta property="og:description" content="Check your store's accessibility technical baseline in seconds. Dated evidence, drift alerts, honest limitations.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="${origin}/">
-<meta property="og:image" content="${origin}/favicon.ico">
+<meta property="og:image" content="${origin}/og.svg">
+<meta property="og:image:type" content="image/svg+xml">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='11' fill='%230B0D12'/%3E%3Cpath d='M24 7 L37 12 V23 C37 32 31.5 38 24 40 C16.5 38 11 32 11 23 V12 Z' fill='none' stroke='%23FFFFFF' stroke-width='3'/%3E%3Cpath d='M17.5 24.5 L22 29 L31 19.5' fill='none' stroke='%232DD4BF' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <script type="application/ld+json">${jsonLd}</script>
 <style nonce="${nonce}">${pageCss()}</style>
@@ -1167,14 +1295,14 @@ function landingHtml(origin, nonce) {
 <h2>Three layers, one honest trail</h2>
 <p class="sub">The free plugin does the catalog work inside wp-admin. The paid service watches for drift and keeps the dated record — the part that matters when someone asks what your store looked like, and when.</p>
 <div class="grid">
-<article class="card"><span class="num">01 · FREE PLUGIN</span><h3>Audit the catalog, fix in place</h3><p>Missing, filename-only, duplicated and title-repeated alt text across products and variations; checkout label and error basics; heading order; icon-only controls; statement presence. Merchant-approved alt drafts from product attributes — you approve every word.</p><p style="margin-top:12px"><a href="${PLUGIN_REPO_URL}">Get the plugin on GitHub</a></p></article>
+<article class="card"><span class="num">01 · FREE PLUGIN</span><h3>Audit the catalog in wp-admin</h3><p>Missing, filename-only, duplicated and title-repeated alt text across products and variations; checkout label and error basics; heading order; icon-only controls; statement presence. Merchant-approved alt drafts from product attributes — you approve every word.</p><p style="margin-top:12px"><a href="${PLUGIN_REPO_URL}">Get the plugin on GitHub</a></p></article>
 <article class="card"><span class="num">02 · STATEMENT</span><h3>Generated from findings</h3><p>Your accessibility statement is drafted from what was actually detected, including unresolved manual-review items. No boilerplate claiming more than the scan supports.</p></article>
 <article class="card"><span class="num">03 · MONITORING</span><h3>Drift alerts + evidence</h3><p>Weekly re-scans catch new products and images breaking your baseline. Every scan lands in a dated evidence pack you can hand to a client or a marketplace. <a href="/evidence/sample">See a sample evidence pack</a>.</p></article>
 </div></div></section>
 
 <section id="evidence"><div class="wrap">
 <h2>What an evidence pack contains</h2>
-<p class="sub">Dated, reproducible, and explicit about what was not assessed. When a client, marketplace or authority asks what your store showed and when, a dated trail is the difference between scrambling and answering.</p>
+<p class="sub">Dated findings, coverage and scan history — reproducible, and explicit about what was not assessed. When a client, marketplace or authority asks what your store showed and when, a dated trail is the difference between scrambling and answering.</p>
 <div class="table-wrap"><table>
 <thead><tr><th scope="col">Section</th><th scope="col">Contents</th></tr></thead>
 <tbody>
@@ -1198,14 +1326,14 @@ function landingHtml(origin, nonce) {
 <h3>Store</h3>
 <div class="price">$<span data-price data-monthly="29" data-annual="290">29</span><small data-per data-monthly="/month" data-annual="/year">/month</small></div>
 <p class="hint">One WooCommerce store.</p>
-<ul><li>Weekly re-scan of your storefront baseline and statement</li><li>Drift alerts when the score drops or a check regresses</li><li>Dated evidence pack (findings, coverage, scan history)</li><li>Manual-review checklist kept current</li></ul>
+<ul><li>Weekly re-scan of your storefront baseline (including statement-link presence)</li><li>Drift alerts when the score drops or a check regresses</li><li>Dated evidence pack (findings, coverage, scan history)</li><li>Manual-review items listed in every evidence pack</li></ul>
 <a class="buy" href="mailto:${CONTACT}?subject=AccessProof%20Store%20founding%20pilot">Join the founding pilot</a><p class="hint">Paid plans open once monitoring + evidence delivery passes our own QA gate. Pilot stores get founding pricing locked.</p>
 </article>
 <article class="plan featured">
 <h3>Agency</h3>
 <div class="price">$<span data-price data-monthly="79" data-annual="790">79</span><small data-per data-monthly="/month" data-annual="/year">/month</small></div>
 <p class="hint">Five stores, built for client work.</p>
-<ul><li>Everything in Store, for 5 stores</li><li>Dated evidence pack per client store</li><li>Drift alerts across all registered stores</li><li>On-demand re-scan per store</li></ul>
+<ul><li>Everything in Store, for 5 stores</li><li>Dated evidence pack per client store (findings, coverage, scan history)</li><li>Drift alerts across all registered stores</li><li>On-demand re-scan per store</li></ul>
 <a class="buy" href="mailto:${CONTACT}?subject=AccessProof%20Agency%20founding%20pilot">Join the founding pilot</a><p class="hint">Paid plans open once monitoring + evidence delivery passes our own QA gate. Pilot agencies get founding pricing locked.</p>
 </article>
 </div>
@@ -1215,7 +1343,7 @@ function landingHtml(origin, nonce) {
 <h2>Questions, answered plainly</h2>
 <details><summary>What does the free grader actually check?</summary><p>One page fetched as static HTML: accessibility-statement link presence, image alt-text coverage (empty alt counts as missing unless marked decorative; duplicated alt is penalised), heading order, form label basics (a title attribute alone is not a label), page language, and title/meta basics. Each finding states what was detected or not detected, how much was sampled, and what was not assessed. If alt text or form labels could not be sampled, the score is capped and the coverage is shown next to it.</p></details>
 <details><summary>Does AccessProof certify my store?</summary><p>No — and be wary of anyone who says an automated tool can. AccessProof is continuous technical baseline monitoring and dated evidence. It is not legal advice or a legal audit. Keyboard flow, focus order, contrast in context and screen-reader experience need human review; we list those items openly instead of passing them silently.</p></details>
-<details><summary>Is this an overlay widget?</summary><p>No. There is no overlay and no injected script on your storefront. The plugin audits your real catalog and checkout data in wp-admin, and fixes are real content changes you approve.</p></details>
+<details><summary>Is this an overlay widget?</summary><p>No. There is no overlay and no injected script on your storefront. The plugin audits your real catalog and checkout data in wp-admin, and every change is a real content change you approve in wp-admin.</p></details>
 <details><summary>What does the paid plan add over the free plugin?</summary><p>Time. Weekly re-scans, drift alerts when your baseline regresses, and a dated evidence pack: findings, coverage and scan history. The free plugin is complete locally; the paid layer is the external monitoring service.</p></details>
 <details><summary>Which stores is this for?</summary><p>WooCommerce stores selling to EU consumers, and agencies looking after them. The European Accessibility Act has applied to e-commerce services since 28 June 2025, which is why a dated baseline trail matters.</p></details>
 </div></section>
@@ -1331,6 +1459,9 @@ function legalPage(origin, nonce, title, bodyHtml) {
 <title>${escapeHtml(title)} — AccessProof for WooCommerce</title>
 <meta name="description" content="${escapeHtml(title)} for AccessProof for WooCommerce. Continuous technical baseline monitoring. Not legal advice or a legal audit.">
 <link rel="canonical" href="${origin}${escapeHtml(title === "Terms of service" ? "/terms" : title === "Privacy policy" ? "/privacy" : "/refunds")}">
+<meta property="og:title" content="${escapeHtml(title)} — AccessProof for WooCommerce">
+<meta property="og:type" content="website">
+<meta property="og:image" content="${origin}/og.svg">
 <style nonce="${nonce}">${pageCss()}</style>
 </head>
 <body>
@@ -1377,12 +1508,12 @@ function privacyHtml() {
 <h2>What we collect and why</h2>
 <ul>
 <li><strong>Free grader:</strong> the URL you submit and the scan result, cached briefly (up to 15 minutes) to avoid re-fetching. Your IP address is hashed for rate limiting; the raw IP is not stored in our database.</li>
-<li><strong>Paid monitoring:</strong> your license key (stored only as a one-way hash), registered store URL, scan results and timestamps, and a hashed evidence-page token. This is what makes weekly re-scans, drift alerts and dated evidence packs work.</li>
+<li><strong>Paid monitoring:</strong> your license key (stored only as a one-way hash), registered store URL, scan results and timestamps, a hashed evidence-page token, the Polar customer/subscription identifiers needed to stop monitoring on cancellation, and — if the plugin sends it — an admin email address for drift alerts. This is what makes weekly re-scans, drift alerts and dated evidence packs work.</li>
 <li><strong>Email:</strong> if you write to us or join the founding pilot, we keep your message to reply and to operate the pilot.</li>
 </ul>
-<p>The free plugin runs its catalog audit locally in your wp-admin. It contacts this service only when you save or validate a license key, sending the key and your site's home URL. No catalog, customer, order or personal data is sent by the plugin.</p>
+<p>The free plugin runs its catalog audit locally in your wp-admin. It contacts this service only when you save or validate a license key, register for monitoring, request a scan, or check monitoring status, sending the key, your site's home URL and, on registration, an admin email if you provide one. No catalog, customer, order or personal data is sent by the plugin.</p>
 <h2>Processors</h2>
-<p>We use <strong>Cloudflare</strong> (hosting, database, cache), <strong>Polar</strong> (merchant of record: payment, invoicing, tax — Polar's own privacy policy applies to checkout data), and <strong>Telegram</strong> (internal sale/drift alerts to us; no customer personal data beyond store URL and score is included). We do not sell personal data and we set no tracking or advertising cookies on this site.</p>
+<p>We use <strong>Cloudflare</strong> (hosting, database, cache), <strong>Polar</strong> (merchant of record: payment, invoicing, tax — Polar's own privacy policy applies to checkout data), and <strong>Telegram</strong> (internal sale/drift alerts to us; no customer personal data beyond store URL and score is included), and <strong>Postmark</strong> (drift-alert email to the admin address you registered, when email alerts are enabled). We do not sell personal data and we set no tracking or advertising cookies on this site.</p>
 <h2>Retention</h2>
 <p>Grader cache entries expire within minutes. Monitoring records (store URL, scan history) are kept while your subscription or pilot is active and for a reasonable period afterwards so your evidence page remains readable; ask us to delete them at any time. Webhook event ids are kept to prevent duplicate processing.</p>
 <h2>Your rights</h2>
@@ -1409,51 +1540,163 @@ function refundsHtml() {
  * site_url is supplied, and that site is activated within the tier cap
  * (Store 1, Agency 5) in D1. Without D1 the answer is
  * valid:false / storage_not_configured — never a guessed valid:true.
- * Keys are stored only as SHA-256 hashes.
+ * Keys are stored only as SHA-256 hashes. Because the raw key is never
+ * stored, weekly re-validation and cancellation webhooks key off the
+ * Polar identifiers captured at validation time (license id, customer
+ * id/email, subscription id) — see revalidateLicense() and the webhook
+ * deactivation path. Every failure keeps a distinct `reason` (plus a
+ * human `message`) end to end so the plugin never has to guess.
  */
 
-function normalizeSiteUrl(raw) {
+const LICENSE_REASON_MESSAGES = {
+  not_configured: "Paid monitoring is not configured on the AccessProof service yet. Your key has not been checked; try again once the founding pilot opens.",
+  benefit_mapping_not_configured: "Paid monitoring is not fully configured on the AccessProof service yet (plan mapping missing). Your key has not been accepted; contact hi@omnilert.tech.",
+  storage_not_configured: "Paid monitoring storage is not configured on the AccessProof service yet. Your key was not activated; try again later.",
+  storage_error: "The AccessProof service could not store your activation. Try Validate now again in a few minutes.",
+  not_found: "That license key was not recognised. Check for typos, and that you pasted the key from your Polar receipt email.",
+  expired: "That license key has expired. Renew the subscription in Polar, then validate again.",
+  revoked: "That license key has been revoked. If this is unexpected, contact hi@omnilert.tech from the checkout email.",
+  not_active: "That license key is not active (cancelled, revoked or disabled). Check the subscription in Polar, then validate again.",
+  unknown_status: "Polar returned an unrecognised license status, so the key was not accepted. Try again later or contact hi@omnilert.tech.",
+  unknown_benefit: "That key belongs to a product AccessProof does not recognise for monitoring. Check you pasted the AccessProof Store/Agency key.",
+  activation_limit_reached: "This license is already activated for the maximum number of stores in its plan (Store 1, Agency 5). Note www.example.com and example.com count as the same store. Deactivate another store or upgrade, then validate again.",
+  site_url_required: "A site URL is required so the license can be bound to this store.",
+  invalid_site_url: "The site URL could not be used for monitoring. It must be a public http(s) URL.",
+  site_not_registered: "This store is not registered for monitoring under that license yet. Save/validate the license in the plugin first.",
+  missing_key: "No license key was supplied.",
+  upstream_unreachable: "The AccessProof service could not reach Polar to check the key. Try again in a few minutes.",
+  upstream_error: "Polar returned an error while checking the key. Try again in a few minutes.",
+  rate_limited: "Too many license checks for now. Wait a while and try again.",
+};
+function licenseReasonMessage(reason) {
+  return LICENSE_REASON_MESSAGES[reason] ||
+    "License check failed (" + reason + "). Try Validate now again, or contact hi@omnilert.tech.";
+}
+
+export function normalizeSiteUrl(raw) {
   const check = validateUrlForFetch(typeof raw === "string" ? raw : "");
   if (!check.ok) return null;
   const u = check.url;
   const path = u.pathname.replace(/\/+$/, "");
+  // www. and apex are the same store for activation identity, so a
+  // Store customer who registers www.example.com and later validates
+  // example.com does not burn their single slot on a phantom site.
+  const host = u.hostname.toLowerCase().replace(/^www\./, "");
   return {
     siteUrl: u.origin + (path || "/"),
-    siteKey: (u.hostname.toLowerCase() + path).slice(0, 300),
-    host: u.hostname.toLowerCase(),
+    siteKey: (host + path).slice(0, 300),
+    host,
   };
 }
 
-async function activateSite(env, licenseHash, tier, site) {
+function polarMetaFrom(data) {
+  const customer = (data && data.customer) || {};
+  return {
+    polarLicenseId: (data && (data.id || data.license_key_id)) || null,
+    customerId: (data && (data.customer_id || customer.id)) || null,
+    customerEmail: ((data && (data.customer_email || customer.email || data.email)) || "")
+      .toString().trim().toLowerCase() || null,
+    subscriptionId: (data && data.subscription_id) || null,
+    status: data && data.status ? String(data.status).toLowerCase() : null,
+  };
+}
+
+async function recordLicenseMeta(env, licenseHash, meta) {
+  if (!meta) return;
+  try {
+    await env.DB.prepare(
+      "UPDATE licenses SET polar_license_id = COALESCE(?, polar_license_id), " +
+      "customer_id = COALESCE(?, customer_id), customer_email = COALESCE(?, customer_email), " +
+      "subscription_id = COALESCE(?, subscription_id), license_status = ?, " +
+      "last_validated_at = ?, deactivated_at = NULL, deactivation_reason = NULL " +
+      "WHERE license_hash = ?"
+    ).bind(meta.polarLicenseId, meta.customerId, meta.customerEmail,
+      meta.subscriptionId, meta.status, new Date().toISOString(), licenseHash).run();
+  } catch { /* pre-migration DB: identifiers simply are not stored yet */ }
+}
+
+async function activateSite(env, licenseHash, tier, site, meta = null) {
   const db = env.DB;
   const now = new Date().toISOString();
+  await ensureSchema(env);
   await db.prepare(
     "INSERT INTO licenses (license_hash, tier, created_at, updated_at) VALUES (?, ?, ?, ?) " +
     "ON CONFLICT(license_hash) DO UPDATE SET tier = excluded.tier, updated_at = excluded.updated_at"
   ).bind(licenseHash, tier, now, now).run();
-  const existing = await db.prepare(
-    "SELECT id, site_url, site_host FROM sites WHERE license_hash = ? AND site_host = ?"
+  await recordLicenseMeta(env, licenseHash, meta);
+  // Match the normalised key and the legacy www. key, so sites activated
+  // before www-stripping are recognised instead of double-counted.
+  let existing = await db.prepare(
+    "SELECT id, site_url, site_host, active FROM sites WHERE license_hash = ? AND site_host = ?"
   ).bind(licenseHash, site.siteKey).first();
-  if (existing) return { ok: true, siteId: existing.id, existing: true };
-  const countRow = await db.prepare(
-    "SELECT COUNT(*) AS n FROM sites WHERE license_hash = ? AND active = 1"
-  ).bind(licenseHash).first();
-  const count = countRow ? Number(countRow.n) || 0 : 0;
-  if (count >= (TIER_SITE_CAPS[tier] || 0)) {
-    return { ok: false, reason: "activation_limit_reached" };
+  if (!existing) {
+    existing = await db.prepare(
+      "SELECT id, site_url, site_host, active FROM sites WHERE license_hash = ? AND site_host = ?"
+    ).bind(licenseHash, ("www." + site.siteKey).slice(0, 300)).first();
+    if (existing) {
+      try {
+        await db.prepare("UPDATE sites SET site_host = ? WHERE id = ?")
+          .bind(site.siteKey, existing.id).run();
+      } catch { /* unique clash: keep legacy key, still the same site */ }
+    }
   }
-  // Placeholder token hash: the usable evidence token is issued (rotated)
-  // by /api/site/register, so validation alone never leaks a live link.
+  const cap = TIER_SITE_CAPS[tier] || 0;
+  if (existing && existing.active === 1) {
+    return { ok: true, siteId: existing.id, existing: true };
+  }
+  if (existing) {
+    // Reactivation after cancellation/deactivation, cap-checked in the
+    // same statement so parallel reactivations cannot exceed the cap.
+    const res = await db.prepare(
+      "UPDATE sites SET active = 1, deactivated_at = NULL, deactivation_reason = NULL " +
+      "WHERE id = ? AND (SELECT COUNT(*) FROM sites WHERE license_hash = ? AND active = 1) < ?"
+    ).bind(existing.id, licenseHash, cap).run().catch(async () =>
+      // Pre-migration DB without deactivation columns.
+      db.prepare(
+        "UPDATE sites SET active = 1 WHERE id = ? AND " +
+        "(SELECT COUNT(*) FROM sites WHERE license_hash = ? AND active = 1) < ?"
+      ).bind(existing.id, licenseHash, cap).run());
+    const changes = res && res.meta ? res.meta.changes : 0;
+    if (changes === 0) return { ok: false, reason: "activation_limit_reached" };
+    return { ok: true, siteId: existing.id, existing: true, reactivated: true };
+  }
+  // Atomic cap: the count check and the insert are one statement, so
+  // parallel validations for different sites cannot both slip under
+  // Store 1 / Agency 5 (the old count-then-insert could).
+  // Placeholder token hash: the usable evidence token is issued by
+  // /api/site/register, so validation alone never leaks a live link.
   const placeholderHash = await sha256Hex(randomToken());
   const inserted = await db.prepare(
-    "INSERT INTO sites (license_hash, site_url, site_host, evidence_token_hash, created_at, active) VALUES (?, ?, ?, ?, ?, 1)"
-  ).bind(licenseHash, site.siteUrl, site.siteKey, placeholderHash, now).run();
+    "INSERT INTO sites (license_hash, site_url, site_host, evidence_token_hash, created_at, active) " +
+    "SELECT ?, ?, ?, ?, ?, 1 " +
+    "WHERE (SELECT COUNT(*) FROM sites WHERE license_hash = ? AND active = 1) < ?"
+  ).bind(licenseHash, site.siteUrl, site.siteKey, placeholderHash, now, licenseHash, cap).run();
+  const changes = inserted && inserted.meta ? inserted.meta.changes : 0;
+  if (changes === 0) {
+    // Lost a race with an identical registration? Then it exists now.
+    const raced = await db.prepare(
+      "SELECT id FROM sites WHERE license_hash = ? AND site_host = ? AND active = 1"
+    ).bind(licenseHash, site.siteKey).first();
+    if (raced) return { ok: true, siteId: raced.id, existing: true };
+    return { ok: false, reason: "activation_limit_reached" };
+  }
   const siteId = inserted && inserted.meta ? inserted.meta.last_row_id : null;
   return { ok: true, siteId, existing: false };
 }
 
-async function validateLicense(env, key, siteUrlRaw) {
-  const fail = (reason, extra = {}) => ({ valid: false, reason, tier: null, ...extra });
+async function findSite(env, licenseHash, site) {
+  const row = await env.DB.prepare(
+    "SELECT * FROM sites WHERE license_hash = ? AND site_host = ?"
+  ).bind(licenseHash, site.siteKey).first().catch(() => null);
+  if (row) return row;
+  return env.DB.prepare(
+    "SELECT * FROM sites WHERE license_hash = ? AND site_host = ?"
+  ).bind(licenseHash, ("www." + site.siteKey).slice(0, 300)).first().catch(() => null);
+}
+
+async function validateLicense(env, key, siteUrlRaw, opts = {}) {
+  const fail = (reason, extra = {}) =>
+    ({ valid: false, reason, message: licenseReasonMessage(reason), tier: null, ...extra });
   if (!env.POLAR_ACCESS_TOKEN || !env.POLAR_ORGANIZATION_ID) return fail("not_configured");
   let tiers = {};
   try { tiers = JSON.parse(env.POLAR_BENEFIT_TIERS || "{}"); } catch { tiers = {}; }
@@ -1483,10 +1726,14 @@ async function validateLicense(env, key, siteUrlRaw) {
   let data;
   try { data = await res.json(); } catch { return fail("upstream_error", { httpStatus: 502 }); }
 
-  const status = String(data.status || "").toLowerCase();
+  const meta = polarMetaFrom(data);
+  const status = meta.status || "";
   const expiresAt = data.expires_at || null;
   const expired = expiresAt ? Date.parse(expiresAt) < Date.now() : false;
   if (expired) return fail("expired", { status: status || null, expires_at: expiresAt });
+  if (status === "revoked" || status === "disabled") {
+    return fail("revoked", { status, expires_at: expiresAt });
+  }
   if (data.valid === false || (status !== "granted" && status !== "active")) {
     return fail(status === "" ? "unknown_status" : "not_active",
       { status: status || null, expires_at: expiresAt });
@@ -1501,9 +1748,29 @@ async function validateLicense(env, key, siteUrlRaw) {
     { tier, status, expires_at: expiresAt });
   if (!env.DB) return fail("storage_not_configured", { tier, status, expires_at: expiresAt });
   const licenseHash = await sha256Hex(key);
+  if (opts.activate === false) {
+    // Status checks must not consume an activation slot.
+    let existing = null;
+    try {
+      await ensureSchema(env);
+      existing = await findSite(env, licenseHash, site);
+    } catch {
+      return fail("storage_error", { tier, status, expires_at: expiresAt, httpStatus: 503 });
+    }
+    if (!existing) {
+      return fail("site_not_registered", { tier, status, expires_at: expiresAt, licenseHash, site });
+    }
+    await recordLicenseMeta(env, licenseHash, meta).catch(() => {});
+    return {
+      valid: true, tier, plan: tier, status, expires_at: expiresAt,
+      site_url: existing.site_url, site_id: existing.id, licenseHash, site,
+      site_newly_activated: false, sites_allowed: TIER_SITE_CAPS[tier],
+      customer_email: meta.customerEmail,
+    };
+  }
   let activation;
   try {
-    activation = await activateSite(env, licenseHash, tier, site);
+    activation = await activateSite(env, licenseHash, tier, site, meta);
   } catch {
     return fail("storage_error", { tier, status, expires_at: expiresAt, httpStatus: 503 });
   }
@@ -1512,9 +1779,10 @@ async function validateLicense(env, key, siteUrlRaw) {
   }
   return {
     valid: true, tier, plan: tier, status, expires_at: expiresAt,
-    site_url: site.siteUrl, site_id: activation.siteId,
+    site_url: site.siteUrl, site_id: activation.siteId, licenseHash, site,
     site_newly_activated: !activation.existing,
     sites_allowed: TIER_SITE_CAPS[tier],
+    customer_email: meta.customerEmail,
   };
 }
 
@@ -1524,17 +1792,210 @@ function licenseKeyFrom(value) {
   return raw.trim();
 }
 
-/* ---------------- paid fulfillment MVP ----------------
- * POST /api/site/register  {license_key, site_url} -> evidence_url
- * POST /api/site/scan-now  {license_key, site_url} -> scan + stored row
- * GET  /evidence/:token    dated evidence report (findings history)
- * GET  /evidence/sample    labelled sample from a real public scan
- * POST /api/internal/rescan-all  bearer INTERNAL_RESCAN_SECRET; the VM
- *   weekly loop calls this (customer keys are hashed, so the loop cannot
- *   and must not replay them against scan-now). 0 Cron Triggers.
+/* ---------------- deactivation (cancellation / revocation) ----------------
+ * Terms promise cancellation stops monitoring while the evidence page
+ * stays readable, so deactivation flips sites.active to 0 (rescan-all
+ * and scan-now stop) and never deletes scans or the evidence token.
  */
 
-async function storeScan(env, siteId, siteUrl, result, finalUrl) {
+async function deactivateSites(env, whereSql, bindArgs, reason) {
+  if (!env.DB) return 0;
+  await ensureSchema(env);
+  const now = new Date().toISOString();
+  try {
+    const res = await env.DB.prepare(
+      "UPDATE sites SET active = 0, deactivated_at = ?, deactivation_reason = ? " +
+      "WHERE active = 1 AND " + whereSql
+    ).bind(now, reason, ...bindArgs).run();
+    return res && res.meta ? Number(res.meta.changes) || 0 : 0;
+  } catch {
+    try {
+      const res = await env.DB.prepare(
+        "UPDATE sites SET active = 0 WHERE active = 1 AND " + whereSql
+      ).bind(...bindArgs).run();
+      return res && res.meta ? Number(res.meta.changes) || 0 : 0;
+    } catch { return 0; }
+  }
+}
+
+async function deactivateLicense(env, licenseHash, reason) {
+  const n = await deactivateSites(env, "license_hash = ?", [licenseHash], reason);
+  try {
+    await env.DB.prepare(
+      "UPDATE licenses SET deactivated_at = ?, deactivation_reason = ?, license_status = ? " +
+      "WHERE license_hash = ?"
+    ).bind(new Date().toISOString(), reason, reason, licenseHash).run();
+  } catch { /* pre-migration */ }
+  return n;
+}
+
+// Webhook path: match by stored Polar customer id / email / subscription
+// id / license id, whichever the event carries. No match (or a
+// pre-migration DB without those columns) deactivates nothing and is
+// reported honestly as 0 — the weekly re-validation is the backstop.
+async function deactivateByCustomer(env, { customerId, customerEmail, subscriptionId, polarLicenseId }, reason) {
+  if (!env.DB) return 0;
+  await ensureSchema(env);
+  const clauses = [], args = [];
+  if (customerId) { clauses.push("customer_id = ?"); args.push(customerId); }
+  if (customerEmail) { clauses.push("LOWER(customer_email) = ?"); args.push(customerEmail.toLowerCase()); }
+  if (subscriptionId) { clauses.push("subscription_id = ?"); args.push(subscriptionId); }
+  if (polarLicenseId) { clauses.push("polar_license_id = ?"); args.push(polarLicenseId); }
+  if (clauses.length === 0) return 0;
+  let licenses = [];
+  try {
+    const rows = await env.DB.prepare(
+      "SELECT license_hash FROM licenses WHERE " + clauses.join(" OR ")
+    ).bind(...args).all();
+    licenses = rows && rows.results ? rows.results : [];
+  } catch { return 0; }
+  // Also match a site admin_email equal to the checkout email, for
+  // registrations where Polar never returned a customer identity.
+  let total = 0;
+  for (const lic of licenses) total += await deactivateLicense(env, lic.license_hash, reason);
+  if (customerEmail) {
+    total += await deactivateSites(env, "LOWER(admin_email) = ?",
+      [customerEmail.toLowerCase()], reason);
+  }
+  return total;
+}
+
+/* ---------------- weekly re-validation against Polar ----------------
+ * rescan-all re-checks every license that has a stored Polar license id
+ * (or subscription id) before scanning. Revoked / disabled / expired /
+ * cancelled licenses deactivate their sites and are not scanned. A
+ * benefit change to a smaller tier deactivates excess sites (oldest
+ * kept). Upstream errors and missing identifiers never deactivate:
+ * they are reported as unknown/skipped and the site is still scanned,
+ * so a Polar outage cannot silently stop a paying customer's service.
+ */
+
+async function polarGet(env, path) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch("https://api.polar.sh" + path, {
+      method: "GET",
+      signal: ctrl.signal,
+      headers: { Authorization: "Bearer " + env.POLAR_ACCESS_TOKEN },
+    });
+    if (res.status === 404) return { state: "not_found" };
+    if (!res.ok) return { state: "unknown", httpStatus: res.status };
+    const data = await res.json().catch(() => null);
+    if (!data) return { state: "unknown" };
+    return { state: "ok", data };
+  } catch {
+    return { state: "unknown" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const DEAD_LICENSE_STATUSES = new Set(["revoked", "disabled", "cancelled", "canceled", "expired"]);
+const DEAD_SUBSCRIPTION_STATUSES = new Set(["canceled", "cancelled", "revoked", "unpaid", "incomplete_expired"]);
+
+async function revalidateLicense(env, lic) {
+  if (!env.POLAR_ACCESS_TOKEN) return { state: "skipped", reason: "polar_not_configured" };
+  let tiers = {};
+  try { tiers = JSON.parse(env.POLAR_BENEFIT_TIERS || "{}"); } catch { tiers = {}; }
+  if (lic.polar_license_id) {
+    const got = await polarGet(env, "/v1/license-keys/" + encodeURIComponent(lic.polar_license_id));
+    if (got.state === "not_found") return { state: "revoked", reason: "license_not_found" };
+    if (got.state !== "ok") return { state: "unknown", reason: "polar_unreachable" };
+    const data = got.data;
+    const status = String(data.status || "").toLowerCase();
+    const expiresAt = data.expires_at || null;
+    if (expiresAt && Date.parse(expiresAt) < Date.now()) return { state: "expired", reason: "expired" };
+    if (DEAD_LICENSE_STATUSES.has(status)) return { state: status === "expired" ? "expired" : "revoked", reason: status };
+    if (status !== "granted" && status !== "active") {
+      return { state: "unknown", reason: "unknown_status_" + (status || "empty") };
+    }
+    const benefitId = data.benefit_id || (data.benefit && data.benefit.id) || null;
+    const tier = benefitId ? tiers[benefitId] : null;
+    return { state: "valid", tier: tier === "store" || tier === "agency" ? tier : lic.tier };
+  }
+  if (lic.subscription_id) {
+    const got = await polarGet(env, "/v1/subscriptions/" + encodeURIComponent(lic.subscription_id));
+    if (got.state === "not_found") return { state: "cancelled", reason: "subscription_not_found" };
+    if (got.state !== "ok") return { state: "unknown", reason: "polar_unreachable" };
+    const status = String(got.data.status || "").toLowerCase();
+    if (DEAD_SUBSCRIPTION_STATUSES.has(status)) return { state: "cancelled", reason: status };
+    if (status === "active" || status === "trialing") return { state: "valid", tier: lic.tier };
+    return { state: "unknown", reason: "unknown_status_" + (status || "empty") };
+  }
+  return { state: "skipped", reason: "no_polar_identifier_stored" };
+}
+
+/* ---------------- paid fulfillment ----------------
+ * POST /api/site/register  {license_key, site_url, admin_email?} -> evidence_url
+ * POST /api/site/scan-now  {license_key, site_url} -> scan + stored row
+ * GET  /api/site/status?license_key&site_url (or POST JSON) -> last
+ *      score, drift alert/message, evidence_url for the plugin notice
+ * GET  /evidence/:token    dated evidence report (findings history)
+ * GET  /evidence/sample    labelled sample from a real public scan
+ * POST /api/internal/rescan-all  bearer secret; the VM weekly loop
+ *   calls this. Each license is re-validated against Polar first (when
+ *   configured); revoked/expired/cancelled sites are deactivated and
+ *   not scanned. 0 Cron Triggers.
+ */
+
+// Evidence tokens are derived (HMAC) from the license hash + site key
+// under a server secret when one is set, so /api/site/status can return
+// the same evidence_url register issued, and re-registering no longer
+// silently rotates a shared link. Without a secret, register falls back
+// to a random token and status honestly reports evidence_url: null.
+function evidenceSecret(env) {
+  return env.EVIDENCE_TOKEN_SECRET || env.BADGE_SECRET || env.INTERNAL_RESCAN_SECRET || null;
+}
+async function derivedEvidenceToken(env, licenseHash, siteKey) {
+  const secret = evidenceSecret(env);
+  if (!secret || !licenseHash || !siteKey) return null;
+  return bytesToB64Url(await hmacBytes(enc.encode(secret),
+    "evidence-v1." + licenseHash + "." + siteKey));
+}
+
+function validEmail(raw) {
+  if (typeof raw !== "string") return null;
+  const email = raw.trim().toLowerCase();
+  if (email.length < 3 || email.length > 254) return null;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
+}
+
+// Drift email to the customer. Sent only when POSTMARK_TOKEN is set and
+// an admin/customer email is on file; otherwise skipped and reported as
+// skipped — never faked as sent.
+async function sendDriftEmail(env, to, siteUrl, drift, score) {
+  if (!env.POSTMARK_TOKEN) return { sent: false, skipped: "postmark_not_configured" };
+  if (!to) return { sent: false, skipped: "no_customer_email" };
+  try {
+    const res = await fetch("https://api.postmarkapp.com/email", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "X-Postmark-Server-Token": env.POSTMARK_TOKEN,
+      },
+      body: JSON.stringify({
+        From: env.POSTMARK_FROM || CONTACT,
+        To: to,
+        Subject: "AccessProof drift alert: " + siteUrl + " baseline score dropped",
+        TextBody:
+          "AccessProof weekly re-scan detected drift on " + siteUrl + ".\n\n" +
+          drift.message + "\n\n" +
+          "Open the evidence pack link saved in your plugin settings for the dated findings, coverage and scan history.\n" +
+          "Continuous technical baseline monitoring. Not legal advice or a legal audit.\n" +
+          ENTITY + " · " + CONTACT,
+        MessageStream: env.POSTMARK_MESSAGE_STREAM || "outbound",
+      }),
+    });
+    if (!res.ok) return { sent: false, skipped: "postmark_http_" + res.status };
+    return { sent: true };
+  } catch {
+    return { sent: false, skipped: "postmark_unreachable" };
+  }
+}
+
+async function storeScan(env, siteId, siteUrl, result, finalUrl, siteRow = null) {
   const scannedAt = new Date().toISOString();
   let drift = null;
   try {
@@ -1545,8 +2006,6 @@ async function storeScan(env, siteId, siteUrl, result, finalUrl) {
       "INSERT INTO scans (site_id, scanned_at, score, coverage_percent, final_url, findings_json, limitations_json) VALUES (?, ?, ?, ?, ?, ?, ?)"
     ).bind(siteId, scannedAt, result.score, result.coverage.coverage_percent,
       finalUrl, JSON.stringify(result.findings), JSON.stringify(result.limitations)).run();
-    await env.DB.prepare("UPDATE sites SET last_scan_at = ? WHERE id = ?")
-      .bind(scannedAt, siteId).run();
     if (prev) {
       const regressions = [];
       try {
@@ -1556,12 +2015,31 @@ async function storeScan(env, siteId, siteUrl, result, finalUrl) {
           if (before && before.status === "pass" && f.status !== "pass") regressions.push(f.id);
         }
       } catch {}
+      const alert = result.score - prev.score <= -10 || regressions.length > 0;
       drift = {
         previous_score: prev.score,
         score_delta: result.score - prev.score,
         regressions,
-        alert: result.score - prev.score <= -10 || regressions.length > 0,
+        alert,
+        message: alert
+          ? "Baseline score " + prev.score + " -> " + result.score +
+            (regressions.length ? "; checks that regressed: " + regressions.join(", ") : "") +
+            " (scanned " + scannedAt + ")."
+          : null,
       };
+    }
+    // Persist the drift flag/message on the site row so the plugin can
+    // surface it via /api/site/status without re-deriving it. A clean
+    // scan clears a previous alert.
+    try {
+      await env.DB.prepare(
+        "UPDATE sites SET last_scan_at = ?, drift_alert = ?, drift_message = ?, drift_at = ? WHERE id = ?"
+      ).bind(scannedAt, drift && drift.alert ? 1 : 0,
+        drift && drift.alert ? drift.message : null,
+        drift && drift.alert ? scannedAt : null, siteId).run();
+    } catch {
+      await env.DB.prepare("UPDATE sites SET last_scan_at = ? WHERE id = ?")
+        .bind(scannedAt, siteId).run();
     }
   } catch {
     return { scannedAt, drift: null, stored: false };
@@ -1571,17 +2049,26 @@ async function storeScan(env, siteId, siteUrl, result, finalUrl) {
       "[ACCESSPROOF] ⚠️ DRIFT " + siteUrl + " score " + drift.previous_score +
       " -> " + result.score +
       (drift.regressions.length ? " regressions: " + drift.regressions.join(", ") : ""));
+    const to = (siteRow && (siteRow.admin_email || siteRow.customer_email)) || null;
+    drift.email = await sendDriftEmail(env, to, siteUrl, drift, result.score);
   }
   return { scannedAt, drift, stored: true };
 }
 
-async function scanSiteAndStore(env, siteId, siteUrl) {
+async function scanSiteAndStore(env, siteId, siteUrl, siteRow = null) {
   const check = validateUrlForFetch(siteUrl);
   if (!check.ok) return { ok: false, error: check.error, httpStatus: 400 };
   const fetched = await fetchHtmlGuarded(check.url);
   if (!fetched.ok) return { ok: false, error: fetched.error, httpStatus: 502 };
   const result = analyzeHtml(fetched.html, siteUrl, { truncated: fetched.truncated });
-  const stored = await storeScan(env, siteId, siteUrl, result, fetched.finalUrl);
+  let row = siteRow;
+  if (!row && env.DB) {
+    row = await env.DB.prepare(
+      "SELECT s.*, l.customer_email FROM sites s " +
+      "LEFT JOIN licenses l ON l.license_hash = s.license_hash WHERE s.id = ?"
+    ).bind(siteId).first().catch(() => null);
+  }
+  const stored = await storeScan(env, siteId, siteUrl, result, fetched.finalUrl, row);
   return { ok: true, result, finalUrl: fetched.finalUrl, ...stored };
 }
 
@@ -1686,6 +2173,7 @@ function evidencePage(origin, nonce, { title, siteUrl, tier, registeredAt, scans
 </div></header>
 <main id="main"><div class="wrap" style="padding:48px 20px">
 ${sample ? `<p class="eyebrow">Sample evidence pack — real scan, public site</p>` : ""}
+${sample ? `<p class="hint">Sample scan dated ${escapeHtml(latest ? latest.scanned_at : "")}. The scanned site changes over time, so this sample is refreshed periodically and its score will drift from a fresh scan; run the free grader for current findings. It shows the format of a paid evidence pack: dated findings, coverage and scan history.</p>` : ""}
 <h1 style="max-width:none">Dated evidence pack</h1>
 <p class="lede">${escapeHtml(siteUrl)}${tier ? " · " + escapeHtml(tier) + " plan" : ""}${registeredAt ? " · registered " + escapeHtml(registeredAt) : ""}</p>
 ${latest ? `
@@ -1806,7 +2294,9 @@ function requireSameOrigin(request, url) {
 async function handleScan(request, env, ctx, url) {
   if (!requireJsonContentType(request)) return json({ error: "content_type_not_allowed" }, 415);
   if (!requireSameOrigin(request, url)) return json({ error: "origin_not_allowed" }, 403);
-  const rl = await rateLimit(request, "scan", SCAN_RATE_LIMIT);
+  // D1-backed counters when DB is bound (per IP hash here, per target
+  // host below), Cache API fallback otherwise. 0 KV writes.
+  const rl = await rateLimit(request, "scan", SCAN_RATE_LIMIT, { env });
   if (!rl.allowed) return json({ error: "rate_limited", retry_after_seconds: 3600 }, 429, { "Retry-After": "3600" });
   const { value, error } = await readJsonBody(request);
   if (error) return json({ error }, 400);
@@ -1814,7 +2304,7 @@ async function handleScan(request, env, ctx, url) {
   if (!check.ok) return json({ error: check.error }, 400);
 
   const secretFp = env.BADGE_SECRET ? (await sha256Hex(env.BADGE_SECRET)).slice(0, 8) : "nosecret";
-  const cacheKey = check.url.toString() + "|" + secretFp;
+  const cacheKey = check.url.toString() + "|v3|" + secretFp;
   const cached = await scanCacheGet(cacheKey);
   if (cached) {
     if (cached.error) return json({ error: cached.error, cached: true }, 502);
@@ -1822,7 +2312,7 @@ async function handleScan(request, env, ctx, url) {
   }
 
   const hostRl = await rateLimit(request, "scan-host", SCAN_HOST_RATE_LIMIT,
-    { identity: check.url.hostname.toLowerCase() });
+    { env, identity: check.url.hostname.toLowerCase().replace(/^www\./, "") });
   if (!hostRl.allowed) return json({ error: "rate_limited", retry_after_seconds: 3600 }, 429, { "Retry-After": "3600" });
 
   const fetched = await fetchHtmlGuarded(check.url);
@@ -1835,12 +2325,15 @@ async function handleScan(request, env, ctx, url) {
   }
 
   const result = analyzeHtml(fetched.html, check.url.toString(), { truncated: fetched.truncated });
+  const badge = await signedBadge(env, result, fetched.finalUrl);
   const payload = {
     ...result,
     final_url: fetched.finalUrl,
     scanned_at: new Date().toISOString(),
     cached: false,
-    badge_url: await signedBadgeUrl(env, result, fetched.finalUrl),
+    badge_url: badge ? badge.url : null,
+    badge_score: badge ? badge.score : null,
+    badge_capped: badge ? badge.capped : null,
   };
   const put = scanCachePut(cacheKey, payload);
   if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put;
@@ -1849,51 +2342,78 @@ async function handleScan(request, env, ctx, url) {
 
 async function handleLicenseValidate(request, env) {
   if (!requireJsonContentType(request)) return json({ valid: false, reason: "content_type_not_allowed" }, 415);
-  const rl = await rateLimit(request, "license", LICENSE_RATE_LIMIT);
-  if (!rl.allowed) return json({ valid: false, reason: "rate_limited" }, 429, { "Retry-After": "3600" });
+  const rl = await rateLimit(request, "license", LICENSE_RATE_LIMIT, { env });
+  if (!rl.allowed) return json({ valid: false, reason: "rate_limited", message: licenseReasonMessage("rate_limited") }, 429, { "Retry-After": "3600" });
   const { value, error } = await readJsonBody(request);
   if (error) return json({ valid: false, reason: error }, 400);
   const key = licenseKeyFrom(value);
-  if (!key || key.length > 512) return json({ valid: false, reason: "missing_key" }, 400);
+  if (!key || key.length > 512) return json({ valid: false, reason: "missing_key", message: licenseReasonMessage("missing_key") }, 400);
   const keyRl = await rateLimit(request, "license-key", LICENSE_RATE_LIMIT,
-    { identity: await sha256Hex(key) });
-  if (!keyRl.allowed) return json({ valid: false, reason: "rate_limited" }, 429, { "Retry-After": "3600" });
+    { env, identity: await sha256Hex(key) });
+  if (!keyRl.allowed) return json({ valid: false, reason: "rate_limited", message: licenseReasonMessage("rate_limited") }, 429, { "Retry-After": "3600" });
   const result = await validateLicense(env, key, value && value.site_url);
-  const { httpStatus, site_id, ...body } = result;
+  const { httpStatus, site_id, licenseHash, site, customer_email, ...body } = result;
   return json(body, httpStatus || 200);
+}
+
+function licenseFailure(result) {
+  return json({
+    error: result.reason,
+    reason: result.reason,
+    message: result.message || licenseReasonMessage(result.reason),
+    tier: result.tier || null,
+  }, result.httpStatus || 403);
 }
 
 async function handleSiteRegister(request, env, url) {
   if (!requireJsonContentType(request)) return json({ error: "content_type_not_allowed" }, 415);
-  const rl = await rateLimit(request, "register", LICENSE_RATE_LIMIT);
-  if (!rl.allowed) return json({ error: "rate_limited" }, 429, { "Retry-After": "3600" });
+  const rl = await rateLimit(request, "register", LICENSE_RATE_LIMIT, { env });
+  if (!rl.allowed) return json({ error: "rate_limited", reason: "rate_limited" }, 429, { "Retry-After": "3600" });
   const { value, error } = await readJsonBody(request);
   if (error) return json({ error }, 400);
   const key = licenseKeyFrom(value);
-  if (!key || key.length > 512) return json({ error: "missing_key" }, 400);
-  const result = await validateLicense(env, key, value && value.site_url);
-  if (!result.valid) {
-    return json({ error: result.reason, tier: result.tier || null }, result.httpStatus || 403);
+  if (!key || key.length > 512) return json({ error: "missing_key", reason: "missing_key", message: licenseReasonMessage("missing_key") }, 400);
+  const adminEmailRaw = value && (value.admin_email || value.adminEmail);
+  const adminEmail = adminEmailRaw ? validEmail(adminEmailRaw) : null;
+  if (adminEmailRaw && !adminEmail) {
+    return json({ error: "invalid_admin_email", reason: "invalid_admin_email",
+      message: "admin_email does not look like a valid email address; drift alerts cannot be sent to it." }, 400);
   }
-  // Issue (rotate) the evidence token. Re-registering invalidates the
-  // previous evidence link; the new link is returned once, here.
-  const token = randomToken();
+  const result = await validateLicense(env, key, value && value.site_url);
+  if (!result.valid) return licenseFailure(result);
+  // Evidence token: derived deterministically when a server secret is
+  // set, so re-registering returns the SAME evidence_url instead of
+  // silently rotating a link the merchant already shared, and
+  // /api/site/status can return it too. Random fallback otherwise.
+  const derived = await derivedEvidenceToken(env, result.licenseHash, result.site.siteKey);
+  const token = derived || randomToken();
   try {
     await env.DB.prepare("UPDATE sites SET evidence_token_hash = ?, site_url = ? WHERE id = ?")
       .bind(await sha256Hex(token), result.site_url, result.site_id).run();
+    if (adminEmail) {
+      await ensureSchema(env);
+      await env.DB.prepare("UPDATE sites SET admin_email = ? WHERE id = ?")
+        .bind(adminEmail, result.site_id).run().catch(() => {});
+    }
   } catch {
-    return json({ error: "storage_error" }, 503);
+    return json({ error: "storage_error", reason: "storage_error", message: licenseReasonMessage("storage_error") }, 503);
   }
   return json({
     ok: true,
     tier: result.tier,
     site_url: result.site_url,
     sites_allowed: result.sites_allowed,
+    admin_email_stored: Boolean(adminEmail),
     evidence_url: url.origin + "/evidence/" + token,
+    evidence_url_stable: Boolean(derived),
     scan_now_url: url.origin + "/api/site/scan-now",
+    status_url: url.origin + "/api/site/status",
     next_steps: [
-      "Save the evidence_url somewhere safe; re-registering rotates it.",
+      derived
+        ? "Save the evidence_url in the plugin settings; re-registering the same license and store returns the same link."
+        : "Save the evidence_url somewhere safe; re-registering rotates it.",
       "Weekly re-scans run automatically; POST /api/site/scan-now with your license key and site_url for an on-demand scan.",
+      "GET /api/site/status with your license key and site_url returns the last score, any drift alert and the evidence_url for the wp-admin notice.",
       "Keep the license key in the plugin settings so validation stays bound to this store.",
     ],
   });
@@ -1901,21 +2421,20 @@ async function handleSiteRegister(request, env, url) {
 
 async function handleSiteScanNow(request, env) {
   if (!requireJsonContentType(request)) return json({ error: "content_type_not_allowed" }, 415);
-  const rl = await rateLimit(request, "scan-now", LICENSE_RATE_LIMIT);
-  if (!rl.allowed) return json({ error: "rate_limited" }, 429, { "Retry-After": "3600" });
+  const rl = await rateLimit(request, "scan-now", LICENSE_RATE_LIMIT, { env });
+  if (!rl.allowed) return json({ error: "rate_limited", reason: "rate_limited" }, 429, { "Retry-After": "3600" });
   const { value, error } = await readJsonBody(request);
   if (error) return json({ error }, 400);
   const key = licenseKeyFrom(value);
-  if (!key || key.length > 512) return json({ error: "missing_key" }, 400);
+  if (!key || key.length > 512) return json({ error: "missing_key", reason: "missing_key", message: licenseReasonMessage("missing_key") }, 400);
   const keyRl = await rateLimit(request, "scan-now-key", 30,
-    { identity: await sha256Hex(key), windowSec: 86400 });
-  if (!keyRl.allowed) return json({ error: "rate_limited", retry_after_seconds: 86400 }, 429, { "Retry-After": "86400" });
+    { env, identity: await sha256Hex(key), windowSec: 86400 });
+  if (!keyRl.allowed) return json({ error: "rate_limited", reason: "rate_limited", retry_after_seconds: 86400 }, 429, { "Retry-After": "86400" });
   const result = await validateLicense(env, key, value && value.site_url);
-  if (!result.valid) {
-    return json({ error: result.reason, tier: result.tier || null }, result.httpStatus || 403);
-  }
+  if (!result.valid) return licenseFailure(result);
   const scanned = await scanSiteAndStore(env, result.site_id, result.site_url);
   if (!scanned.ok) return json({ error: scanned.error }, scanned.httpStatus || 502);
+  const badge = await signedBadge(env, scanned.result, scanned.finalUrl);
   return json({
     ok: true,
     tier: result.tier,
@@ -1925,7 +2444,108 @@ async function handleSiteScanNow(request, env) {
     stored: scanned.stored,
     drift: scanned.drift,
     ...scanned.result,
-    badge_url: await signedBadgeUrl(env, scanned.result, scanned.finalUrl),
+    badge_url: badge ? badge.url : null,
+    badge_score: badge ? badge.score : null,
+    badge_capped: badge ? badge.capped : null,
+  });
+}
+
+// GET /api/site/status?license_key=...&site_url=...  (POST JSON also
+// accepted, preferred so the key stays out of URLs/logs). Returns the
+// last score, persisted drift alert/message and the evidence_url so
+// the plugin can show an admin notice without storing the token link
+// being the only copy. Possession of the license key is the auth; a
+// deactivated site still reports its last state with active:false.
+async function handleSiteStatus(request, env, url) {
+  const rl = await rateLimit(request, "site-status", LICENSE_RATE_LIMIT, { env });
+  if (!rl.allowed) return json({ error: "rate_limited", reason: "rate_limited" }, 429, { "Retry-After": "3600" });
+  let key = "", siteUrlRaw = "";
+  if (request.method.toUpperCase() === "POST") {
+    if (!requireJsonContentType(request)) return json({ error: "content_type_not_allowed" }, 415);
+    const { value, error } = await readJsonBody(request);
+    if (error) return json({ error }, 400);
+    key = licenseKeyFrom(value);
+    siteUrlRaw = (value && value.site_url) || "";
+  } else {
+    const auth = request.headers.get("authorization") || "";
+    key = (request.headers.get("x-accessproof-license") ||
+      (auth.startsWith("Bearer ") ? auth.slice(7) : "") ||
+      url.searchParams.get("license_key") || url.searchParams.get("key") || "").trim();
+    siteUrlRaw = url.searchParams.get("site_url") || "";
+  }
+  if (!key || key.length > 512) {
+    return json({ error: "missing_key", reason: "missing_key", message: licenseReasonMessage("missing_key") }, 400);
+  }
+  const site = normalizeSiteUrl(siteUrlRaw);
+  if (!site) {
+    const reason = siteUrlRaw ? "invalid_site_url" : "site_url_required";
+    return json({ error: reason, reason, message: licenseReasonMessage(reason) }, 400);
+  }
+  if (!env.DB) {
+    return json({ error: "storage_not_configured", reason: "storage_not_configured",
+      message: licenseReasonMessage("storage_not_configured") }, 503);
+  }
+  await ensureSchema(env);
+  const licenseHash = await sha256Hex(key);
+  let row = null;
+  try {
+    row = await env.DB.prepare(
+      "SELECT s.*, l.tier, l.customer_email FROM sites s " +
+      "LEFT JOIN licenses l ON l.license_hash = s.license_hash " +
+      "WHERE s.license_hash = ? AND s.site_host = ?"
+    ).bind(licenseHash, site.siteKey).first();
+    if (!row) {
+      row = await env.DB.prepare(
+        "SELECT s.*, l.tier, l.customer_email FROM sites s " +
+        "LEFT JOIN licenses l ON l.license_hash = s.license_hash " +
+        "WHERE s.license_hash = ? AND s.site_host = ?"
+      ).bind(licenseHash, ("www." + site.siteKey).slice(0, 300)).first();
+    }
+  } catch {
+    return json({ error: "storage_error", reason: "storage_error" }, 503);
+  }
+  if (!row) {
+    // Surface the distinct license reason (cap, unknown benefit, ...)
+    // instead of a bare not-found, without consuming an activation.
+    const check = await validateLicense(env, key, siteUrlRaw, { activate: false });
+    if (!check.valid) return licenseFailure(check);
+    return json({ error: "site_not_registered", reason: "site_not_registered",
+      message: licenseReasonMessage("site_not_registered") }, 404);
+  }
+  let lastScan = null;
+  try {
+    lastScan = await env.DB.prepare(
+      "SELECT scanned_at, score, coverage_percent, final_url FROM scans " +
+      "WHERE site_id = ? ORDER BY scanned_at DESC LIMIT 1"
+    ).bind(row.id).first();
+  } catch { /* status still reports registration state */ }
+  // Evidence URL only when the derived token matches what is stored;
+  // a legacy random token cannot be reconstructed and is reported null.
+  let evidenceUrl = null;
+  const derived = await derivedEvidenceToken(env, licenseHash, site.siteKey);
+  if (derived && row.evidence_token_hash &&
+      timingSafeEqual(await sha256Hex(derived), row.evidence_token_hash)) {
+    evidenceUrl = url.origin + "/evidence/" + derived;
+  }
+  const driftAlert = row.drift_alert === 1 || row.drift_alert === true;
+  return json({
+    ok: true,
+    tier: row.tier || null,
+    site_url: row.site_url,
+    active: row.active === 1,
+    deactivation_reason: row.deactivation_reason || null,
+    registered_at: row.created_at || null,
+    last_score: lastScan ? lastScan.score : null,
+    last_coverage_percent: lastScan ? lastScan.coverage_percent : null,
+    last_scan_at: lastScan ? lastScan.scanned_at : (row.last_scan_at || null),
+    drift_alert: driftAlert,
+    drift_message: driftAlert ? (row.drift_message || null) : null,
+    drift_at: driftAlert ? (row.drift_at || null) : null,
+    drift: driftAlert
+      ? { alert: true, message: row.drift_message || null, at: row.drift_at || null }
+      : { alert: false, message: null, at: null },
+    evidence_url: evidenceUrl,
+    admin_email_stored: Boolean(row.admin_email || row.customer_email),
   });
 }
 
@@ -1942,23 +2562,89 @@ async function handleInternalRescan(request, env) {
     const body = await request.json();
     if (body && Number.isInteger(body.limit)) limit = Math.max(1, Math.min(50, body.limit));
   } catch { /* empty body is fine */ }
+  await ensureSchema(env);
+  // Opportunistic rate-counter cleanup (expired fixed windows).
+  try {
+    await env.DB.prepare("DELETE FROM rate_counters WHERE window_end < ?")
+      .bind(Math.floor(Date.now() / 1000)).run();
+  } catch { /* pre-migration */ }
   let sites;
   try {
     const rows = await env.DB.prepare(
-      "SELECT id, site_url, site_host FROM sites WHERE active = 1 ORDER BY COALESCE(last_scan_at, created_at) ASC LIMIT ?"
+      "SELECT s.*, l.tier, l.polar_license_id, l.customer_id, l.customer_email, l.subscription_id " +
+      "FROM sites s LEFT JOIN licenses l ON l.license_hash = s.license_hash " +
+      "WHERE s.active = 1 ORDER BY COALESCE(s.last_scan_at, s.created_at) ASC LIMIT ?"
     ).bind(limit).all();
     sites = rows && rows.results ? rows.results : [];
   } catch {
-    return json({ error: "storage_error" }, 503);
+    try {
+      const rows = await env.DB.prepare(
+        "SELECT id, site_url, site_host, license_hash FROM sites WHERE active = 1 " +
+        "ORDER BY COALESCE(last_scan_at, created_at) ASC LIMIT ?"
+      ).bind(limit).all();
+      sites = rows && rows.results ? rows.results : [];
+    } catch {
+      return json({ error: "storage_error" }, 503);
+    }
+  }
+  // Re-validate each distinct license against Polar before scanning it.
+  const verdicts = new Map();
+  for (const site of sites) {
+    if (!verdicts.has(site.license_hash)) {
+      verdicts.set(site.license_hash, await revalidateLicense(env, {
+        tier: site.tier || "store",
+        polar_license_id: site.polar_license_id || null,
+        subscription_id: site.subscription_id || null,
+      }));
+    }
   }
   const results = [];
+  const deactivated = [];
+  const keptPerLicense = new Map();
   for (const site of sites) {
-    const scanned = await scanSiteAndStore(env, site.id, site.site_url);
+    const verdict = verdicts.get(site.license_hash);
+    if (verdict.state === "revoked" || verdict.state === "expired" || verdict.state === "cancelled") {
+      const n = await deactivateLicense(env, site.license_hash, verdict.reason || verdict.state);
+      deactivated.push({ site_url: site.site_url, reason: verdict.reason || verdict.state, sites_deactivated: n });
+      results.push({ site_url: site.site_url, ok: false, deactivated: true,
+        error: "license_" + verdict.state, reason: verdict.reason || verdict.state });
+      continue;
+    }
+    // Tier downgrade (e.g. Agency -> Store): keep the oldest sites up
+    // to the new cap, deactivate the excess instead of monitoring free.
+    const originalTier = site.tier;
+    if (verdict.state === "valid" && verdict.tier && verdict.tier !== site.tier) {
+      try {
+        await env.DB.prepare("UPDATE licenses SET tier = ?, updated_at = ? WHERE license_hash = ?")
+          .bind(verdict.tier, new Date().toISOString(), site.license_hash).run();
+      } catch { /* keep stored tier */ }
+      site.tier = verdict.tier;
+    }
+    const cap = TIER_SITE_CAPS[site.tier] || 1;
+    const kept = keptPerLicense.get(site.license_hash) || 0;
+    const downgraded = verdict.state === "valid" && verdict.tier &&
+      (TIER_SITE_CAPS[verdict.tier] || 1) < (TIER_SITE_CAPS[originalTier] || 1);
+    if (downgraded && kept >= cap) {
+      await deactivateSites(env, "id = ?", [site.id], "tier_downgrade_over_cap");
+      deactivated.push({ site_url: site.site_url, reason: "tier_downgrade_over_cap", sites_deactivated: 1 });
+      results.push({ site_url: site.site_url, ok: false, deactivated: true,
+        error: "tier_downgrade_over_cap", reason: "tier_downgrade_over_cap" });
+      continue;
+    }
+    keptPerLicense.set(site.license_hash, kept + 1);
+    const scanned = await scanSiteAndStore(env, site.id, site.site_url, site);
     results.push(scanned.ok
-      ? { site_url: site.site_url, ok: true, score: scanned.result.score, drift: scanned.drift }
-      : { site_url: site.site_url, ok: false, error: scanned.error });
+      ? { site_url: site.site_url, ok: true, score: scanned.result.score, drift: scanned.drift,
+          revalidation: verdict.state, revalidation_reason: verdict.reason || null }
+      : { site_url: site.site_url, ok: false, error: scanned.error,
+          revalidation: verdict.state, revalidation_reason: verdict.reason || null });
   }
-  return json({ ok: true, scanned: results.filter((r) => r.ok).length, results });
+  return json({
+    ok: true,
+    scanned: results.filter((r) => r.ok).length,
+    deactivated,
+    results,
+  });
 }
 
 async function handleEvidence(request, env, url, token) {
@@ -1975,7 +2661,7 @@ async function handleEvidence(request, env, url, token) {
     }), nonce, 200, { "Referrer-Policy": "no-referrer" });
   }
   if (!env.DB) return json({ error: "storage_not_configured" }, 503);
-  const rl = await rateLimit(request, "evidence", 60);
+  const rl = await rateLimit(request, "evidence", 60, { env });
   if (!rl.allowed) return json({ error: "rate_limited" }, 429, { "Retry-After": "3600" });
   if (!/^[A-Za-z0-9_-]{32,128}$/.test(token)) return json({ error: "not_found" }, 404);
   let site;
@@ -2023,6 +2709,15 @@ function safeJsonArray(raw) {
   } catch { return []; }
 }
 
+const DEACTIVATING_WEBHOOK_TYPES = new Map([
+  ["subscription.canceled", "subscription_canceled"],
+  ["subscription.cancelled", "subscription_canceled"],
+  ["subscription.revoked", "subscription_revoked"],
+  ["order.refunded", "order_refunded"],
+  ["license_key.revoked", "license_revoked"],
+  ["license_key.disabled", "license_revoked"],
+]);
+
 async function handlePolarWebhook(request, env, ctx) {
   const rawBody = await request.text();
   if (rawBody.length > 262_144) return json({ error: "body_too_large" }, 413);
@@ -2041,6 +2736,31 @@ async function handlePolarWebhook(request, env, ctx) {
   const eventId = request.headers.get("webhook-id") || "";
   if (await markEventSeen(env, eventId, type)) return json({ ok: true, duplicate: true });
 
+  // Cancellation / revocation / refund stops monitoring (Terms), while
+  // evidence pages stay readable. Sites are matched by the Polar
+  // customer id/email, subscription id or license id captured at
+  // validation/registration; unmatched events deactivate nothing and
+  // say so (deactivated: 0) — weekly re-validation is the backstop.
+  if (DEACTIVATING_WEBHOOK_TYPES.has(type)) {
+    const customer = data.customer || {};
+    const deactivated = await deactivateByCustomer(env, {
+      customerId: data.customer_id || customer.id || null,
+      customerEmail: (data.customer_email || customer.email || data.email || "")
+        .toString().trim().toLowerCase() || null,
+      subscriptionId: type.startsWith("subscription.")
+        ? (data.id || data.subscription_id || null)
+        : (data.subscription_id || null),
+      polarLicenseId: type.startsWith("license_key.")
+        ? (data.id || data.license_key_id || null)
+        : (data.license_key_id || null),
+    }, DEACTIVATING_WEBHOOK_TYPES.get(type));
+    const alert = telegramAlert(env,
+      "[ACCESSPROOF] ⛔ " + type + " — monitoring deactivated for " +
+      deactivated + " site(s)");
+    if (ctx && ctx.waitUntil) ctx.waitUntil(alert); else await alert;
+    return json({ ok: true, deactivated });
+  }
+
   if (type === "order.created" || type === "subscription.created") {
     const amount = typeof data.amount === "number" ? data.amount
       : typeof data.total_amount === "number" ? data.total_amount : null;
@@ -2054,7 +2774,27 @@ async function handlePolarWebhook(request, env, ctx) {
   return json({ ok: true });
 }
 
+const HEAD_PATHS = new Set([
+  "/", "/terms", "/privacy", "/refunds", "/health", "/llms.txt",
+  "/robots.txt", "/sitemap.xml", "/favicon.ico", "/og.svg",
+  "/evidence/sample", "/badge.svg",
+]);
+
 export async function handleRequest(request, env = {}, ctx = null) {
+  // HEAD on landing/legal/meta routes: same status and headers as GET,
+  // empty body, so link checkers and uptime monitors do not report the
+  // legal pages as missing.
+  if (request.method.toUpperCase() === "HEAD") {
+    const path = new URL(request.url).pathname;
+    if (!HEAD_PATHS.has(path)) return json({ error: "not_found" }, 404);
+    const getRequest = new Request(request.url, { method: "GET", headers: request.headers });
+    const res = await routeRequest(getRequest, env, ctx);
+    return new Response(null, { status: res.status, headers: res.headers });
+  }
+  return routeRequest(request, env, ctx);
+}
+
+async function routeRequest(request, env = {}, ctx = null) {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method.toUpperCase();
@@ -2096,6 +2836,12 @@ export async function handleRequest(request, env = {}, ctx = null) {
   if (path === "/api/site/scan-now") {
     if (method !== "POST") return json({ error: "method_not_allowed" }, 405, { Allow: "POST" });
     return handleSiteScanNow(request, env);
+  }
+  if (path === "/api/site/status") {
+    if (method !== "GET" && method !== "POST") {
+      return json({ error: "method_not_allowed" }, 405, { Allow: "GET, POST" });
+    }
+    return handleSiteStatus(request, env, url);
   }
   if (path === "/api/internal/rescan-all") {
     if (method !== "POST") return json({ error: "method_not_allowed" }, 405, { Allow: "POST" });
@@ -2140,6 +2886,7 @@ export async function handleRequest(request, env = {}, ctx = null) {
       "",
       "## API",
       "- POST /api/scan {\"url\": \"https://example.com/\"} — deterministic one-page baseline check (same-origin browser use).",
+      "- Evidence packs contain dated findings, coverage and scan history, with limitations and manual-review items.",
       "- GET /health — service status.",
       "",
       "Contact: " + CONTACT + " · " + ENTITY + ".",
@@ -2159,6 +2906,9 @@ export async function handleRequest(request, env = {}, ctx = null) {
   }
   if (path === "/favicon.ico" && method === "GET") {
     return text(FAVICON_SVG, "image/svg+xml; charset=utf-8");
+  }
+  if (path === "/og.svg" && method === "GET") {
+    return text(OG_SVG, "image/svg+xml; charset=utf-8", 200, "public, max-age=86400");
   }
   return json({ error: "not_found" }, 404);
 }

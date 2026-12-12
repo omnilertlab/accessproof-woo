@@ -19,6 +19,7 @@ delete_option( 'accessproof_woo_license' );
 delete_transient( 'accessproof_woo_audit_cache' );
 delete_transient( 'accessproof_woo_statement_cache' );
 delete_transient( 'accessproof_woo_audit_lock' );
+delete_transient( 'accessproof_woo_site_status' );
 
 if ( is_multisite() ) {
 	// number => 0: no 100-site default cap, so large networks clean up fully.
@@ -35,6 +36,7 @@ if ( is_multisite() ) {
 		delete_transient( 'accessproof_woo_audit_cache' );
 		delete_transient( 'accessproof_woo_statement_cache' );
 		delete_transient( 'accessproof_woo_audit_lock' );
+		delete_transient( 'accessproof_woo_site_status' );
 		restore_current_blog();
 	}
 }
