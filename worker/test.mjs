@@ -527,13 +527,13 @@ const polarEnv = (db) => ({
 });
 
 /* ---------- routes: landing / legal / health ---------- */
-await test("GET / landing: pilot mailto only, no buy links, trust fixes", async () => {
+await test("GET / landing: checkout live after E2E proof, trust fixes", async () => {
   const res = await handleRequest(req("/"), {});
   assert.equal(res.status, 200);
   const html = await res.text();
   assert.match(html, /id="scan-form"/);
-  assert.match(html, /mailto:hi@omnilert\.tech\?subject=AccessProof%20Store%20founding%20pilot/);
-  assert.ok(!html.includes("buy.polar.sh"), "checkout links must stay pulled");
+  assert.match(html, /buy\.polar\.sh/);
+  assert.ok(html.includes("Start Store plan") && html.includes("Start Agency plan"), "buy buttons present");
   assert.ok(!html.includes("TODO_POLAR"));
   assert.ok(!/fines for missing|daily penalties/i.test(html), "unsourced fines claim removed");
   assert.ok(!/Affiliates earn/i.test(html), "affiliate claim removed");
@@ -1143,7 +1143,7 @@ await test("SEO guides: 3 pages live, claim-safe, grader entry, sitemap/llms/HEA
     const html = await res.text();
     assert.match(html, /Not legal advice or a legal audit/, path);
     assert.ok(!/compliant|violates|certified/i.test(html), path + " claim rule");
-    assert.ok(!html.includes("buy.polar.sh"), path + " checkout stays pulled");
+    assert.ok(!html.includes("Start Store plan"), path + " no buy buttons on SEO pages");
     assert.match(html, /<form action="\/" method="get">/, path + " grader entry");
     assert.match(html, /name="url"/, path);
     assert.match(html, new RegExp('rel="canonical" href="https://accessproof\\.example' + path.replaceAll("/", "\\/") + '"'), path);

@@ -1212,8 +1212,8 @@ function landingHtml(origin, nonce) {
         url: origin + "/",
         description: "Audits a WooCommerce catalog and checkout for accessibility technical-baseline gaps — product image alt text, checkout labels, heading order and accessibility-statement presence — with dated evidence packs and drift monitoring. Continuous technical baseline monitoring. Not legal advice or a legal audit.",
         offers: [
-          { "@type": "Offer", name: "Store (founding pilot)", price: "29", priceCurrency: "USD", url: origin + "/#pricing", availability: "https://schema.org/PreOrder" },
-          { "@type": "Offer", name: "Agency (founding pilot)", price: "79", priceCurrency: "USD", url: origin + "/#pricing", availability: "https://schema.org/PreOrder" },
+          { "@type": "Offer", name: "Store (founding pilot)", price: "29", priceCurrency: "USD", url: origin + "/#pricing", availability: "https://schema.org/InStock" },
+          { "@type": "Offer", name: "Agency (founding pilot)", price: "79", priceCurrency: "USD", url: origin + "/#pricing", availability: "https://schema.org/InStock" },
         ],
         author: { "@type": "Organization", name: "OmniLertLab", email: CONTACT },
       },
@@ -1327,14 +1327,14 @@ function landingHtml(origin, nonce) {
 <div class="price">$<span data-price data-monthly="29" data-annual="290">29</span><small data-per data-monthly="/month" data-annual="/year">/month</small></div>
 <p class="hint">One WooCommerce store.</p>
 <ul><li>Weekly re-scan of your storefront baseline (including statement-link presence)</li><li>Drift alerts when the score drops or a check regresses</li><li>Dated evidence pack (findings, coverage, scan history)</li><li>Manual-review items listed in every evidence pack</li></ul>
-<a class="buy" href="mailto:${CONTACT}?subject=AccessProof%20Store%20founding%20pilot">Join the founding pilot</a><p class="hint">Paid plans open once monitoring + evidence delivery passes our own QA gate. Pilot stores get founding pricing locked.</p>
+<a class="buy" data-checkout data-monthly="https://buy.polar.sh/polar_cl_ZsuosaAutk1EmQilbGQqrcSaj5TR9HIm5g6r51QziX6" data-annual="https://buy.polar.sh/polar_cl_9z5a1vk5x9ZSc4GOuIzbJJJ09TAxR7YLnxlwj1fMoiG" href="https://buy.polar.sh/polar_cl_ZsuosaAutk1EmQilbGQqrcSaj5TR9HIm5g6r51QziX6">Start Store plan</a><p class="hint">Founding pilot pricing, locked while you stay subscribed. 14-day refund.</p>
 </article>
 <article class="plan featured">
 <h3>Agency</h3>
 <div class="price">$<span data-price data-monthly="79" data-annual="790">79</span><small data-per data-monthly="/month" data-annual="/year">/month</small></div>
 <p class="hint">Five stores, built for client work.</p>
 <ul><li>Everything in Store, for 5 stores</li><li>Dated evidence pack per client store (findings, coverage, scan history)</li><li>Drift alerts across all registered stores</li><li>On-demand re-scan per store</li></ul>
-<a class="buy" href="mailto:${CONTACT}?subject=AccessProof%20Agency%20founding%20pilot">Join the founding pilot</a><p class="hint">Paid plans open once monitoring + evidence delivery passes our own QA gate. Pilot agencies get founding pricing locked.</p>
+<a class="buy" data-checkout data-monthly="https://buy.polar.sh/polar_cl_oO9jRY9kazvLSCDEHscREjgUU0Kv7gPkWVL630MnlDA" data-annual="https://buy.polar.sh/polar_cl_1i3g5lOIAhR6HeYivKj5Ww24hQJSDopv62AL7428fCs" href="https://buy.polar.sh/polar_cl_oO9jRY9kazvLSCDEHscREjgUU0Kv7gPkWVL630MnlDA">Start Agency plan</a><p class="hint">Founding pilot pricing, locked while you stay subscribed. 14-day refund.</p>
 </article>
 </div>
 </div></section>
@@ -1434,7 +1434,7 @@ var monthly=document.getElementById("bill-monthly"),annual=document.getElementBy
 function setBilling(mode){
   monthly.setAttribute("aria-pressed",mode==="monthly"?"true":"false");
   annual.setAttribute("aria-pressed",mode==="annual"?"true":"false");
-  document.querySelectorAll("[data-price]").forEach(function(el){el.textContent=el.getAttribute("data-"+mode);});
+  document.querySelectorAll("[data-checkout]").forEach(function(el){el.href=el.getAttribute("data-"+mode);});document.querySelectorAll("[data-price]").forEach(function(el){el.textContent=el.getAttribute("data-"+mode);});
   document.querySelectorAll("[data-per]").forEach(function(el){el.textContent=el.getAttribute("data-"+mode);});
 }
 monthly.addEventListener("click",function(){setBilling("monthly");});
@@ -1832,25 +1832,32 @@ async function validateLicense(env, key, siteUrlRaw, opts = {}) {
   if (!tiers || typeof tiers !== "object" || Object.keys(tiers).length === 0) {
     return fail("benefit_mapping_not_configured");
   }
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
-  let res;
-  try {
-    res = await fetch("https://api.polar.sh/v1/license-keys/validate", {
-      method: "POST",
-      signal: ctrl.signal,
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer " + env.POLAR_ACCESS_TOKEN,
-      },
-      body: JSON.stringify({ key, organization_id: env.POLAR_ORGANIZATION_ID }),
-    });
-  } catch {
+  // Polar validate requires benefit_id; try each mapped benefit until granted.
+  let res = null;
+  for (const benefitId of Object.keys(tiers)) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      res = await fetch("https://api.polar.sh/v1/license-keys/validate", {
+        method: "POST",
+        signal: ctrl.signal,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + String(env.POLAR_ACCESS_TOKEN).trim(),
+          "Polar-Version": "2026-10",
+          "User-Agent": "AccessProof/1.3 (+https://accessproof.omnilert.tech)",
+        },
+        body: JSON.stringify({ key, organization_id: env.POLAR_ORGANIZATION_ID, benefit_id: benefitId }),
+      });
+    } catch {
+      clearTimeout(timer);
+      return fail("upstream_unreachable", { httpStatus: 502 });
+    }
     clearTimeout(timer);
-    return fail("upstream_unreachable", { httpStatus: 502 });
+    if (res.status !== 404 && res.status !== 422) break;
+    res = null;
   }
-  clearTimeout(timer);
-  if (res.status === 404 || res.status === 422) return fail("not_found");
+  if (!res) return fail("not_found");
   if (!res.ok) return fail("upstream_error", { httpStatus: 502 });
   let data;
   try { data = await res.json(); } catch { return fail("upstream_error", { httpStatus: 502 }); }
@@ -2006,7 +2013,7 @@ async function polarGet(env, path) {
     const res = await fetch("https://api.polar.sh" + path, {
       method: "GET",
       signal: ctrl.signal,
-      headers: { Authorization: "Bearer " + env.POLAR_ACCESS_TOKEN },
+      headers: { Authorization: "Bearer " + String(env.POLAR_ACCESS_TOKEN).trim() },
     });
     if (res.status === 404) return { state: "not_found" };
     if (!res.ok) return { state: "unknown", httpStatus: res.status };
